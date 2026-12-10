@@ -26,7 +26,7 @@ import copy
 import dataclasses
 import inspect
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from typing import Any
 
@@ -1421,6 +1421,162 @@ def extract_history(turns: list[Mapping[str, Any]], max_output_chars: list[int],
 
     entries = [repl_entry(turn, chars) for turn, chars in zip(turns, max_output_chars, strict=True)]
     return REPLHistory(entries=entries, max_output_chars=default)
+
+
+# ---- a per-call view of the planner's history (history_view.py) ---------------------------------
+
+#: The keyword each RLM predictor is handed its earlier iterations under, by role.
+_HISTORY_KWARG = {"action": "history", "extract": "repl_history"}
+
+
+def call_history_turns(role: str, kwargs: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """The finished iterations one predictor call was handed, oldest first, or ``None``.
+
+    Each is ``{reasoning, code, output, max_output_chars, variables_info, label}``; the last two
+    are what the action call's event carried and ``None`` on the extract path. ``None`` overall when
+    the history is missing or holds a message that is not an RLM event, which a view cannot shape.
+    """
+    from dspy.primitives.repl_types import REPLEntry, is_repl_event, split_repl_event
+
+    history = kwargs.get(_HISTORY_KWARG[role])
+    turns: list[dict[str, Any]] = []
+    if role == "action":
+        messages = getattr(history, "messages", None)
+        if not isinstance(messages, list):
+            return None
+        for m in messages:
+            if not (isinstance(m, dict) and is_repl_event(m)):
+                return None
+            inputs, entry, _ = split_repl_event(m)
+            if not isinstance(entry, REPLEntry):
+                return None
+            turns.append({"reasoning": entry.reasoning, "code": entry.code, "output": entry.output,
+                          "max_output_chars": entry.max_output_chars,
+                          "variables_info": inputs.get("variables_info"),
+                          "label": inputs.get("iteration")})
+        return turns
+    entries = getattr(history, "entries", None)
+    if not isinstance(entries, list):
+        return None
+    return [{"reasoning": e.reasoning, "code": e.code, "output": e.output,
+             "max_output_chars": e.max_output_chars, "variables_info": None, "label": None}
+            for e in entries]
+
+
+def view_history(role: str, turns: list[Mapping[str, Any]], items: Sequence[Any], *,
+                 variables_info: list[str], default_chars: int) -> Any:
+    """The history object a predictor call is handed under ``items``, for the live call and the render.
+
+    One builder for both sides is what makes the render equal the request that was sent. ``turns``
+    holds every finished iteration as :func:`call_history_turns` returns them; a synthetic event is
+    labelled with its own label and shown under the call's ``variables_info``.
+    """
+    import dspy
+    from dspy.primitives.repl_types import REPLEntry, REPLHistory, build_repl_event
+
+    from .history_view import Keep, Replace, shown_part
+
+    def entry(turn: Mapping[str, Any], item: Keep | Replace) -> Any:
+        return REPLEntry(reasoning=shown_part(turn, item, "reasoning"),
+                         code=shown_part(turn, item, "code"),
+                         output=shown_part(turn, item, "output"),
+                         max_output_chars=turn["max_output_chars"])
+
+    if role == "action":
+        events = []
+        for item in items:
+            if isinstance(item, Keep | Replace):
+                turn = turns[item.iteration - 1]
+                events.append(build_repl_event(
+                    {"variables_info": list(turn["variables_info"] or []), "iteration": turn["label"]},
+                    entry(turn, item)))
+            else:
+                events.append(build_repl_event(
+                    {"variables_info": list(variables_info), "iteration": item.label},
+                    REPLEntry(reasoning=item.reasoning, code=item.code, output=item.output,
+                              max_output_chars=default_chars)))
+        return dspy.History(messages=events)
+    return REPLHistory(entries=[entry(turns[i.iteration - 1], i) for i in items],
+                       max_output_chars=default_chars)
+
+
+def with_turn_note(signature: Any) -> Any:
+    """``signature`` with the turn-note input field appended (``history_view.TURN_NOTE_FIELD``)."""
+    import dspy
+
+    from .history_view import TURN_NOTE_DESC, TURN_NOTE_FIELD
+
+    return signature.append(TURN_NOTE_FIELD, dspy.InputField(desc=TURN_NOTE_DESC), type_=str)
+
+
+def call_signature(predictor: Any, kwargs: Mapping[str, Any]) -> Any:
+    """The signature a predictor call formats with: the per-call one dspy passes, else its own."""
+    return kwargs.get("signature") or predictor.signature
+
+
+def with_call_history(role: str, kwargs: Mapping[str, Any], history: Any) -> dict[str, Any]:
+    """``kwargs`` with the call's history replaced by ``history``."""
+    return {**kwargs, _HISTORY_KWARG[role]: history}
+
+
+def call_history_chars(role: str, kwargs: Mapping[str, Any]) -> int | None:
+    """The output cap the call's history object applies to every entry, or ``None`` (the action call)."""
+    return getattr(kwargs.get(_HISTORY_KWARG[role]), "max_output_chars", None) if role == "extract" else None
+
+
+def call_variables_info(kwargs: Mapping[str, Any]) -> list[str]:
+    return list(kwargs.get("variables_info") or [])
+
+
+def call_iteration(kwargs: Mapping[str, Any]) -> int | None:
+    """The 1-based number in an action call's ``N/max`` iteration label, or ``None``."""
+    label = kwargs.get("iteration")
+    try:
+        return int(str(label).split("/", 1)[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def format_call_messages(predictor: Any, kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The OpenAI-style messages this predictor call would send, formatted without callbacks.
+
+    Used to measure a candidate view. It takes the path ``Predict.forward`` and ``Adapter.__call__``
+    take up to the format: the predictor's own preprocessing, the adapter it would resolve, and that
+    adapter's ``_call_preprocess``, which renames the planner's reasoning field to ``plan``. Callbacks
+    are off so a measurement never reaches the kit's step capture, which records the call's real format.
+    """
+    import dspy
+    from dspy.adapters.decision import resolve_adapter
+    from dspy.adapters.utils import _get_adapter
+    from dspy.clients.capabilities import planning_scope
+
+    with dspy.context(callbacks=[]):
+        lm, config, signature, demos, inputs = predictor._forward_preprocess(**dict(kwargs))
+        adapter = resolve_adapter(lm, _get_adapter(), signature, predictor.fields, predictor.signature)
+        lm_kwargs = dict(config)
+        with planning_scope(lm, lm_kwargs):
+            processed = adapter._call_preprocess(lm, lm_kwargs, signature, inputs)
+            prompt = adapter.format(processed, demos, inputs)
+    return prompt_messages(prompt) or []
+
+
+def install_call_transform(predictor: Any, transform: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    """Make every call of ``predictor`` go through ``transform(kwargs)`` first.
+
+    Set on the instance, under ``forward`` and ``aforward``, which ``Module.__call__`` and ``acall``
+    look up after the callbacks fire. The predictor keeps its identity, so the trace's role lookup
+    still finds it, and the adapter, the step capture and the LM see the transformed call.
+    """
+    cls = type(predictor)
+
+    def forward(**kwargs: Any) -> Any:
+        return cls.forward(predictor, **transform(kwargs))
+
+    async def aforward(**kwargs: Any) -> Any:
+        return await cls.aforward(predictor, **transform(kwargs))
+
+    predictor.forward = forward
+    predictor.aforward = aforward
 
 
 #: Options ``dspy.RLM`` takes per call beside the task's inputs that the kit refuses, each with why.

@@ -72,6 +72,10 @@ keeps that text in `RLMTaskError`'s own message rather than only on `__cause__`.
   exportable as SFT/RL datasets (reward-free: scoring belongs to your trainer). Offline readers
   get the generic half computed for them: run facts, rubric facts, and utilization metrics,
   including which tool calls produced nothing usable, and what they cost.
+- **Long runs that still fit, still recorded.** A `history_policy` decides what each planner
+  call is shown of its earlier iterations (`KeepLatest`, `TokenBudget`, or your own), and
+  `read_iteration` lets the model read back what was hidden. The trace stores the view each call
+  was sent, so the SFT export still rebuilds every request byte for byte.
 - **The recursion seat, interceptable.** Every sub-LM escalation is traced as a
   `sub_call` automatically: no wrapper needed. `intercept_sub_lm` adds a deterministic
   validate/post-process pipeline on top; `model_as_tool` lets the main LM choose to

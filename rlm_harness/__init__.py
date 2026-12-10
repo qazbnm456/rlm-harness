@@ -41,6 +41,18 @@ from .dataset import (
     export_sft_turns,
     run_label_bundle,
 )
+from .history_view import (
+    HistoryPolicy,
+    HistoryViewError,
+    Keep,
+    KeepLatest,
+    Replace,
+    Synthetic,
+    TokenBudget,
+    Turn,
+    ViewCall,
+    compact_turn,
+)
 from .isolation import run_in_subprocess
 from .large_text import LargeText, LargeTextRefused
 from .memory import (
@@ -105,6 +117,7 @@ from .trace import (
     EVENT_RUN_START,
     EVENT_SUB_CALL,
     EVENT_TOOL_CALL,
+    EVENT_VIEW_ERROR,
     TraceRecorder,
     current_recorder,
     group_by_run,
@@ -153,6 +166,19 @@ __all__ = [
     # 1.25.0: what each planner call was shown, so a request can be re-rendered exactly
     "EVENT_RLM_SETUP",
     "EVENT_EXTRACT",
+    # 2.1.0: a history policy failed and the run ended without a retry
+    "EVENT_VIEW_ERROR",
+    # 2.1.0: what each planner call is shown of the finished iterations (history_view.py)
+    "HistoryPolicy",
+    "KeepLatest",
+    "TokenBudget",
+    "Keep",
+    "Replace",
+    "Synthetic",
+    "Turn",
+    "ViewCall",
+    "compact_turn",
+    "HistoryViewError",
     # replay + dataset
     "load_timeline",
     "reconstruct",

@@ -442,6 +442,68 @@ def _request(role: str, p: dict, seg: dict, predictors: dict, setup: dict,
     fmt = adapter if adapter is not None else build_adapter(identity)
 
     variables = p.get("variables_info", setup.get("variables_info"))
+    if "view" in p:
+        inputs = _viewed_inputs(role, p, seg, setup, variables)
+    else:
+        inputs = _full_inputs(role, p, seg, setup, variables)
+    if "turn_note" in p:
+        from .history_view import TURN_NOTE_FIELD
+
+        inputs[TURN_NOTE_FIELD] = p["turn_note"]
+    demos = list(p.get("demos", spec.get("demos")) or [])
+    messages = _dspy_compat.prompt_messages(fmt.format(signature, demos, inputs))
+    return signature, fmt, identity, messages
+
+
+def _max_iterations(setup: dict) -> int:
+    max_iters = setup.get("max_iterations")
+    if not isinstance(max_iters, int):
+        raise RenderError("rlm_setup records no max_iterations, which labels each earlier turn")
+    return max_iters
+
+
+def _viewed_inputs(role: str, p: dict, seg: dict, setup: dict, variables: Any) -> dict[str, Any]:
+    """The call's inputs when a history policy chose what it was shown (``p["view"]``).
+
+    Built from the recorded view, never by running the policy again, with the same builder the live
+    call used (``_dspy_compat.view_history``).
+    """
+    from . import _dspy_compat
+    from .history_view import decode_view
+
+    patches = (setup.get("history_view") or {}).get("patches") or []
+    try:
+        items = decode_view(p["view"], patches)
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise RenderError(f"the recorded view cannot be read: {exc}") from exc
+    finished = p.get("turns_finished")
+    if not isinstance(finished, int):
+        raise RenderError("a viewed call records no turns_finished")
+    turns = _earlier_turns(seg, finished)
+    chars = _turn_chars(turns, setup)
+    default = p.get("max_output_chars", setup.get("max_output_chars"))
+    if role == ROLE_ACTION:
+        max_iters = _max_iterations(setup)
+        raw = [{"reasoning": t.get("reasoning") or "", "code": t.get("code") or "",
+                "output": t.get("output") or "", "max_output_chars": c,
+                "variables_info": list(variables or []), "label": f"{j}/{max_iters}"}
+               for j, (t, c) in enumerate(zip(turns, chars, strict=True), 1)]
+        history = _dspy_compat.view_history(role, raw, items, variables_info=list(variables or []),
+                                            default_chars=setup.get("max_output_chars"))
+        return {"variables_info": variables, "history": history, "iteration": p.get("iteration")}
+    raw = [{"reasoning": t.get("reasoning") or "", "code": t.get("code") or "",
+            "output": t.get("output") or "", "max_output_chars": c,
+            "variables_info": None, "label": None}
+           for t, c in zip(turns, chars, strict=True)]
+    history = _dspy_compat.view_history(role, raw, items, variables_info=list(variables or []),
+                                        default_chars=default)
+    return {"variables_info": variables, "repl_history": history}
+
+
+def _full_inputs(role: str, p: dict, seg: dict, setup: dict, variables: Any) -> dict[str, Any]:
+    """The call's inputs when it was shown every earlier turn in full."""
+    from . import _dspy_compat
+
     turns = _earlier_turns(seg, p["history_len"])
     chars = _turn_chars(turns, setup)
     inputs: dict[str, Any] = {"variables_info": variables}
@@ -454,9 +516,7 @@ def _request(role: str, p: dict, seg: dict, predictors: dict, setup: dict,
     else:
         inputs["repl_history"] = _dspy_compat.extract_history(
             turns, chars, p.get("max_output_chars", setup.get("max_output_chars")))
-    demos = list(p.get("demos", spec.get("demos")) or [])
-    messages = _dspy_compat.prompt_messages(fmt.format(signature, demos, inputs))
-    return signature, fmt, identity, messages
+    return inputs
 
 
 def _wire_outputs(signature: Any, values: Mapping[str, Any]) -> dict[str, Any]:
@@ -616,6 +676,11 @@ def render_counterfactual_extracts(
             continue   # counted by the caller through `legacy_layout_calls`
         if seg["result"] is None or seg["extract"] is not None or final.get("extract") is not False:
             continue   # the trajectory did not end by SUBMIT, or the run failed
+        if setup.get("history_view"):
+            # A history policy shaped every call, and a real extract would have been shown the
+            # policy's view, which the trace cannot produce for a call that was never made.
+            skipped += len(cuts)
+            continue
         submitted = _submitted_outputs(seg) if steps else None
         if submitted is None:
             skipped += len(cuts)

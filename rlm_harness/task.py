@@ -23,7 +23,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Sequence
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NoReturn
 
 import dspy
 from pydantic import BaseModel
@@ -32,11 +32,31 @@ from . import _dspy_compat
 from ._retry import run_with_retry
 from ._toolname import with_model_facing_description
 from .config import RLMConfig
+from .history_view import (
+    RECALL_TOOL,
+    ROLE_ACTION,
+    TURN_NOTE_FIELD,
+    HistoryPolicy,
+    HistoryViewError,
+    Turn,
+    ViewCall,
+    encode_view,
+    estimate_tokens,
+    is_identity,
+    recall_text,
+    validate_view,
+)
 from .optimize import FINGERPRINT_KEY as _FINGERPRINT_KEY
 from .runtime import _PARSE_WRAPPED, get_config, get_sub_lm
 from .sandbox import SandboxCancelled, build_interpreter, caller_owned
 from .sub_lm import _ensure_sub_call_recording, bind_recorder_to_sub_lm
-from .trace import EVENT_COMPILED_INSTRUCTIONS, _ensure_tool_timing, current_recorder
+from .trace import (
+    EVENT_COMPILED_INSTRUCTIONS,
+    EVENT_VIEW_ERROR,
+    _ensure_tool_timing,
+    current_recorder,
+    record_tool_call,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -183,9 +203,10 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
     :func:`_compose_capture` turns these into JSON once, for the attempt that reaches the trace.
     """
 
-    def __init__(self, roles: dict[str, Any], tracker: Any) -> None:
+    def __init__(self, roles: dict[str, Any], tracker: Any, view_state: Any = None) -> None:
         self._roles = [(role, predictor) for role, predictor in roles.items()]
         self._tracker = tracker
+        self._view_state = view_state
         self._open: dict[str, Any] | None = None
         self.calls: list[dict[str, Any]] = []
 
@@ -213,6 +234,11 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
         bound = _bind_format_inputs(inputs)
         if bound is not None:
             self._open["format"] = (instance, *bound)
+            # What the history view sent on this call, staged by the call's transform just before.
+            staged = getattr(self._view_state, "pending", None)
+            if staged is not None:
+                self._view_state.pending = None
+                self._open.update({k: v for k, v in staged.items() if v is not None})
             # Counted now: dspy keeps appending to the same `dspy.History` object after this call.
             self._open["history_events"] = _dspy_compat.repl_events_in(bound[2].get("history"))
 
@@ -239,6 +265,8 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
             self._open.pop("reasoning_content", None)
 
     def on_module_end(self, call_id, outputs, exception=None):
+        if self._open is not None and self._open["call_id"] != call_id:
+            return   # a module called inside this one ended, not this call
         call, self._open = self._open, None
         if call is None:
             return
@@ -297,6 +325,7 @@ def _compose_capture(
     rlm: Any, calls: list[dict[str, Any]], trajectory: Sequence[Any], *, attempt: int,
     run_tag: str | None, inputs_sha256: dict[str, str] | None = None,
     lms: dict[str, Any] | None = None, prediction: Any = None,
+    history_view: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """One attempt's captured calls as trace payloads: ``rlm_setup``, per-turn fields, the extract.
 
@@ -378,6 +407,12 @@ def _compose_capture(
         setup["lm"] = lm_block
     if run_tag is not None:
         setup["run_tag"] = run_tag
+    # The policy that shaped the requests, and the text its views put in place of an iteration's,
+    # each distinct text once: the calls refer to it by index (`history_view.encode_view`).
+    patches: list[dict[str, Any]] = []
+    patch_index: dict[str, int] = {}
+    if history_view is not None:
+        setup["history_view"] = {**history_view, "patches": patches}
 
     def _fields(call: dict[str, Any]) -> dict[str, Any]:
         role = call["role"]
@@ -411,6 +446,13 @@ def _compose_capture(
                 as_json = _demos_as_json(demos)
                 if as_json != predictors.get(role, {}).get("demos"):
                     out["demos"] = as_json
+        if "view_items" in call:
+            # What this call was shown instead of every finished iteration in full. The render
+            # rebuilds the request from it; `history_len` counts the events actually sent.
+            out["view"] = encode_view(call["view_items"], patches, patch_index)
+            out["turns_finished"] = call["turns_finished"]
+        if "turn_note" in call:
+            out["turn_note"] = call["turn_note"]
         if "messages_sha256" in call:
             out["messages_sha256"] = call["messages_sha256"]
         if "completion" in call:
@@ -603,6 +645,127 @@ def _applied_budgets(sub_lm: Any, config: Any, caps_dropped: bool) -> dict[str, 
     return out
 
 
+@contextlib.contextmanager
+def _outside_capture():
+    """Run a task hook with the kit's own capture callbacks off, and the caller's kept.
+
+    A history policy or a turn note may call a dspy module or an LM itself, inside the planner
+    call's capture window; its format, its reply and its parse must not be taken for the planner's.
+    """
+    existing = list(dspy.settings.get("callbacks") or [])
+    kept = [c for c in existing if not isinstance(c, _MainStepTimer | _StepCapture)]
+    if len(kept) == len(existing):
+        yield
+        return
+    with dspy.context(callbacks=kept):
+        yield
+
+
+class _ViewState:
+    """One run's history view: the policy, the note hook, and what the latest call was handed.
+
+    ``turns`` is every finished iteration as the latest action call received them, which is what
+    ``read_iteration`` answers from. ``pending`` is what the current call's transform sent, staged for
+    :class:`_StepCapture` to attach to that call when the adapter formats it.
+    """
+
+    def __init__(self, policy: HistoryPolicy | None, note: Callable[..., Any] | None,
+                 max_iterations: int, default_chars: int) -> None:
+        self.policy = policy
+        self.note = note
+        self.max_iterations = max_iterations
+        self.default_chars = default_chars
+        self.turns: list[Turn] = []
+        self.pending: dict[str, Any] | None = None
+        self.described: dict[str, Any] | None = None
+
+    def transform(self, role: str, predictor: Any) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def apply(kwargs: dict[str, Any]) -> dict[str, Any]:
+            raw = _dspy_compat.call_history_turns(role, kwargs)
+            if raw is None:
+                if self.policy is not None:
+                    self._fail("policy", role, None, "the call's history holds messages that are "
+                               "not RLM iterations, which a history policy cannot shape")
+                return kwargs
+            turns = [Turn(i, t["reasoning"], t["code"], t["output"]) for i, t in enumerate(raw, 1)]
+            iteration = _dspy_compat.call_iteration(kwargs) if role == ROLE_ACTION else None
+            if role == ROLE_ACTION:
+                self.turns = turns
+            # `sent` is read when `measure` runs: the note hook measures the call without its
+            # note, the policy measures it with the note it will carry.
+            sent = dict(kwargs)
+            staged: dict[str, Any] = {}
+            counter = getattr(self.policy, "counter", None) or estimate_tokens
+            variables = _dspy_compat.call_variables_info(kwargs)
+            chars = _dspy_compat.call_history_chars(role, kwargs) or self.default_chars
+
+            def viewed(items: Any) -> dict[str, Any]:
+                return _dspy_compat.with_call_history(role, sent, _dspy_compat.view_history(
+                    role, raw, items, variables_info=variables, default_chars=chars))
+
+            def measure(items: Any) -> int:
+                checked = validate_view(items, turns, role)
+                return int(counter(_dspy_compat.format_call_messages(predictor, viewed(checked))))
+
+            call = ViewCall(role=role, iteration=iteration, max_iterations=self.max_iterations,
+                            recall=role == ROLE_ACTION and self.policy is not None, measure=measure)
+            if self.note is not None:
+                try:
+                    with _outside_capture():
+                        note = self.note(call, turns)
+                    if note is not None and not isinstance(note, str):
+                        raise TypeError(f"turn_note returned {type(note).__name__}, not a str or None")
+                except Exception as exc:
+                    self._fail("turn_note", role, iteration, f"{type(exc).__name__}: {exc}", exc)
+                if note:
+                    sent["signature"] = _dspy_compat.with_turn_note(
+                        _dspy_compat.call_signature(predictor, kwargs))
+                    sent[TURN_NOTE_FIELD] = note
+                    staged["turn_note"] = note
+            if self.policy is not None:
+                try:
+                    with _outside_capture():
+                        items = validate_view(self.policy.view(turns, call), turns, role)
+                except Exception as exc:
+                    self._fail("policy", role, iteration, f"{type(exc).__name__}: {exc}", exc)
+                if not is_identity(items, len(turns)):
+                    sent = viewed(items)
+                    staged["view_items"] = items
+                    staged["turns_finished"] = len(turns)
+            self.pending = staged or None
+            return sent
+
+        return apply
+
+    def _fail(self, hook: str, role: str, iteration: int | None, message: str,
+              cause: BaseException | None = None) -> NoReturn:
+        policy = self.policy
+        payload = {"hook": hook, "policy": getattr(policy, "name", None),
+                   "version": getattr(policy, "version", None),
+                   "role": role, "iteration": iteration, "error": message}
+        recorder = current_recorder()
+        if recorder is not None:
+            with contextlib.suppress(Exception):
+                recorder.record(EVENT_VIEW_ERROR, payload)
+        what = "turn_note" if hook == "turn_note" else f"history policy {payload['policy']!r}"
+        raise HistoryViewError(
+            f"{what} failed on the {role} call"
+            + (f" for iteration {iteration}" if iteration is not None else "") + f": {message}"
+        ) from cause
+
+    def read_iteration(self, n: int) -> str:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            n = 0
+        turns = self.turns
+        if not 1 <= n <= len(turns):
+            span = f"1..{len(turns)}" if turns else "none yet"
+            return f"[read_iteration] no finished iteration {n}; finished iterations: {span}."
+        return recall_text(turns[n - 1])
+
+
+
 class RLMTask:
     """Base class for a single RLM-backed task. Subclass and set the class vars."""
 
@@ -643,6 +806,13 @@ class RLMTask:
     #: `super().__init__()`. It would otherwise raise AttributeError from a read-only property.
     _tools_override: Sequence[Callable[..., Any]] | None = None
 
+    #: What each planner call is shown of the finished iterations (``rlm_harness.history_view``).
+    #: ``None`` (the default) shows every iteration in full, as dspy does. A policy also adds the
+    #: ``read_iteration`` tool, so the model can read back what the view hid. Like ``tools``, a
+    #: class-body declaration or the ``history_policy=`` kwarg, which wins.
+    history_policy: HistoryPolicy | None = None
+    _policy_override: HistoryPolicy | None = None
+
     def __init__(
         self,
         *,
@@ -654,6 +824,7 @@ class RLMTask:
         tools: Sequence[Callable[..., Any]] | None = None,
         compiled_instructions: str | None = None,
         run_tag: str | None = None,
+        history_policy: HistoryPolicy | None = None,
     ) -> None:
         if not self.signature:
             raise ValueError(f"{type(self).__name__} must define `signature`")
@@ -702,6 +873,7 @@ class RLMTask:
         #: grouping a corpus by model, budget or experiment arm. The kit never reads it, and `None`
         #: writes no key.
         self._run_tag = None if run_tag is None else str(run_tag)
+        self._policy_override = history_policy
 
     @property
     def resolved_tools(self) -> Sequence[Callable[..., Any]]:
@@ -721,6 +893,39 @@ class RLMTask:
         if self._tools_override is not None:
             return self._tools_override
         return self.tools
+
+    @property
+    def resolved_history_policy(self) -> HistoryPolicy | None:
+        """The history policy this task runs with: the ``history_policy=`` kwarg, else the declaration."""
+        if self._policy_override is not None:
+            return self._policy_override
+        return self.history_policy
+
+    def turn_note(self, call: ViewCall, turns: Sequence[Turn]) -> str | None:
+        """A note for this planner call only, or ``None`` for none. Override to send one.
+
+        The note is sent in the call's ``turn_note`` input field, described to the model as
+        information rather than instruction, and recorded on the call's trace event. Later calls do
+        not see it: each call gets only the note this method returns for it. ``call`` says which
+        call this is (``call.role``, ``call.iteration``); ``turns`` holds every finished iteration.
+        """
+        return None
+
+    def _notes_declared(self) -> bool:
+        return type(self).turn_note is not RLMTask.turn_note
+
+    def _recall_tool(self) -> Callable[..., Any]:
+        task = self
+
+        def read_iteration(n: int) -> str:
+            """Return iteration n in full (reasoning, code and output), also when your history shows it compacted or leaves it out. n is the number in that iteration's `iteration` field."""
+            state = getattr(task, "_view_state", None)
+            text = state.read_iteration(n) if state is not None else (
+                "[read_iteration] no finished iteration yet.")
+            record_tool_call(RECALL_TOOL, args={"n": n}, ok=not text.startswith("[read_iteration]"))
+            return text
+
+        return read_iteration
 
     def _build_rlm(self) -> dspy.RLM:
         # Reads `self._staged`, set by `arun` for this run: the input fields whose value is a
@@ -878,7 +1083,10 @@ class RLMTask:
         Both the build and :meth:`compiled_fingerprint` need this list, and a fingerprint taken
         over anything else would be over text the model never reads.
         """
-        return [with_model_facing_description(_ensure_tool_timing(t)) for t in self.resolved_tools]
+        tools = list(self.resolved_tools)
+        if self.resolved_history_policy is not None:
+            tools.append(self._recall_tool())
+        return [with_model_facing_description(_ensure_tool_timing(t)) for t in tools]
 
     #: The fingerprint keys an artifact is REFUSED over. The rest of the block is recorded for a
     #: reader and deliberately not compared, which each one's entry in
@@ -1277,7 +1485,9 @@ class RLMTask:
                 logger.warning("could not hash the task inputs; rlm_setup omits inputs_sha256",
                                exc_info=True)
         inputs, self._staged = stage_inputs(inputs)
+        self._view_state = None
         rlm = self._build_rlm()
+        view_state = self._install_history_view(rlm)
         # Two wrappers, and the ORDER is load-bearing.
         #
         # INNER (`_ensure_sub_call_recording`, 1.7.0): make the escalation record itself even when
@@ -1340,7 +1550,8 @@ class RLMTask:
             index = attempts_started[0]
             attempts_started[0] += 1
             baseline = _dspy_compat.usage_baseline(tracker) if tracker is not None else {}
-            capture = _StepCapture(roles, tracker) if recorder is not None and roles else None
+            capture = (_StepCapture(roles, tracker, view_state)
+                       if recorder is not None and roles else None)
             if capture is not None:
                 attempt_calls[index] = capture.calls
             try:
@@ -1380,6 +1591,7 @@ class RLMTask:
                     inputs_sha256=bound_digests,
                     lms={"main": dspy.settings.lm, "sub": self._sub_lm},
                     prediction=captured["prediction"],
+                    history_view=view_state.described if view_state is not None else None,
                 )
             except Exception:
                 logger.warning("could not compose the step capture; the trace keeps turns only",
@@ -1424,7 +1636,9 @@ class RLMTask:
                     # A SandboxCancelled means a caller explicitly asked for this run to
                     # STOP: retrying would transparently respawn the sandbox and restart
                     # the whole trajectory from scratch, silently absorbing the cancel.
-                    non_retryable=(SandboxCancelled,),
+                    # A HistoryViewError is deterministic: the same history gives the same
+                    # failure, so a retry would only spend the budget again.
+                    non_retryable=(SandboxCancelled, HistoryViewError),
                     # An LM error dspy itself calls non-retryable (auth/billing/config/
                     # invalid-request/unsupported-model) burns the whole retry budget
                     # re-running the same doomed trajectory for nothing. Fails fast instead,
@@ -1458,6 +1672,38 @@ class RLMTask:
         finally:
             self._teardown_interpreter()
             _usage_stack.close()
+
+    def _install_history_view(self, rlm: Any) -> _ViewState | None:
+        """Route both predictors' calls through this run's history view, when the task has one.
+
+        Nothing is installed without a policy or a ``turn_note`` override, so such a task sends
+        exactly what dspy builds.
+        """
+        policy = self.resolved_history_policy
+        notes = self._notes_declared()
+        if policy is None and not notes:
+            return None
+        if notes and TURN_NOTE_FIELD in rlm.signature.input_fields:
+            raise ValueError(
+                f"{type(self).__name__} declares an input field named {TURN_NOTE_FIELD!r}, which is "
+                "the field the kit sends turn notes in; rename the input field")
+        described = None
+        if policy is not None:
+            try:
+                described = json.loads(json.dumps(policy.describe()))
+            except Exception as exc:
+                raise HistoryViewError(
+                    f"history policy {getattr(policy, 'name', None)!r} cannot describe itself as JSON "
+                    f"for the trace: {type(exc).__name__}: {exc}") from exc
+        budgets = _dspy_compat.rlm_budget_values(rlm)
+        state = _ViewState(policy, self.turn_note if notes else None,
+                           int(budgets.get("max_iterations") or 0),
+                           int(budgets.get("max_output_chars") or 10_000))
+        state.described = described
+        for role, predictor in _dspy_compat.rlm_predictor_roles(rlm).items():
+            _dspy_compat.install_call_transform(predictor, state.transform(role, predictor))
+        self._view_state = state
+        return state
 
     def _teardown_interpreter(self) -> None:
         """Shut down the sandbox interpreter built for this run, if any.
