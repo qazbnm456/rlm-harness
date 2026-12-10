@@ -475,8 +475,9 @@ def export_counterfactual_extracts(
     writing it as the parsed SUBMIT's repr reproduces that ``FINAL: {...}`` line exactly.
 
     ``custom_types`` and ``adapter`` work as in ``export_sft_turns(render="adapter")``. Skipped and
-    counted in a warning: a trajectory whose SUBMIT values cannot be read, and a cut that would leave
-    an empty history. A run that ended by extract, failed, or predates ``rlm_setup`` (1.25.0)
+    counted in a warning: a trajectory whose SUBMIT values cannot be read, a cut that would leave
+    an empty history, and every cut of a trajectory run under a history policy, whose real extract
+    call would have been shown a view the trace cannot produce for a call that was never made. A run that ended by extract, failed, or predates ``rlm_setup`` (1.25.0)
     contributes nothing and is not counted. This function imports dspy.
     """
     from .prompt_record import legacy_layout_calls, render_counterfactual_extracts
@@ -493,7 +494,7 @@ def export_counterfactual_extracts(
     if skipped:
         logger.warning(
             "export_counterfactual_extracts skipped %d record(s): SUBMIT values that could not be "
-            "read back from the trace, or a cut that left no history",
+            "read back from the trace, a cut that left no history, or a run under a history policy",
             skipped,
         )
     _warn_legacy_layout("export_counterfactual_extracts", legacy)

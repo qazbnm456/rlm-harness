@@ -2605,6 +2605,72 @@ deliberately unchanged.
   NEGATIVE gap as unknown rather than as data (traces written before 1.6.1 can contain them; see
   that entry in `CHANGELOG.md`).
 
+## Changing what the planner sees (`history_view.py`)
+
+dspy shows every planner call each earlier iteration in full, so a long run can outgrow the model's context window partway through. A task changes what each call is shown with two declarations on `RLMTask`, and the kit records what they sent so `export_sft_turns(render="adapter")` still rebuilds each request byte for byte:
+
+- `history_policy`, a `HistoryPolicy` that picks, before every `generate_action` and `extract` call, which finished iterations to show and how. It applies to that call only: dspy's own history stays complete, and the next call starts from it again.
+- `turn_note`, a method that returns a note for one call, or `None`. The note goes into that call's user message as a `turn_note` input field, which the request describes as information rather than an instruction. Later calls do not see it.
+
+```python
+from rlm_harness import KeepLatest, RLMTask, TokenBudget
+
+class Investigate(RLMTask):
+    signature = "report: str -> finding: str"
+    output_field = "finding"
+    history_policy = KeepLatest(keep=4, block=5)   # or TokenBudget(24_000, keep=2, block=4)
+
+    def turn_note(self, call, turns):
+        if call.role == "action" and call.iteration == 1:
+            return "An earlier pass already listed the files under src/."
+        return None
+```
+
+`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends exactly what dspy builds.
+
+### The built-in policies
+
+- `KeepLatest(keep, block=1)` keeps the latest `keep` iterations whole and compacts older ones, `block` at a time. With `F` finished iterations, the oldest `max(0, (F - keep) // block * block)` are compacted, so between `keep` and `keep + block - 1` iterations are always shown whole. The start of the request changes once every `block` iterations, which keeps a server's prefix cache useful in between. With `keep=4, block=5`, the call for iteration 10 is the first to show compacted iterations, and it compacts 1 to 5 together.
+- `TokenBudget(max_tokens, keep=1, block=1, counter=None)` fits the whole request in `max_tokens`: the system message, the inputs, the turn note and the history, measured as the call would send them. It compacts the oldest iterations `block` at a time and never the latest `keep`. If compacting every allowed block is still over budget, an action call then leaves the compacted iterations out, oldest block first. When nothing fits, it sends the smallest view and lets the model's context limit decide. Each candidate view is formatted to measure it, so with `F` finished iterations one call costs up to about `2F / block` formats; a larger `block` makes it cheaper. The default counter is characters divided by four. Pass `counter=` (a function of the OpenAI-style messages) and `counter_name=` to use a tokenizer; the name goes into the trace.
+
+A compacted iteration keeps its reasoning, and its code and output are replaced by one-line notes that carry its number: `# iteration 3: code hidden (12 lines). read_iteration(3) returns it.` and `[iteration 3: output hidden (4,210 chars). read_iteration(3) returns it.]`. `compact_turn(turn, call)` builds that replacement for a policy of your own.
+
+### `read_iteration`
+
+Setting a policy adds one tool, `read_iteration(n)`, which returns iteration `n` in full: its reasoning, code and output. It works for an iteration the view compacted and for one it left out, because the kit keeps the full history. `n` is the `N` of the `N/max` label each iteration was shown with, the same number the compacted notes carry. The extract call has no tools, so its notes do not mention the tool.
+
+### Writing a policy
+
+Subclass `HistoryPolicy`, set `name` and `version`, return the parameters from `params()`, and implement `view(turns, call)`. `turns` holds every finished iteration as `Turn(iteration, reasoning, code, output)`. `call` is a `ViewCall`: `role` (`"action"` or `"extract"`), `iteration` (the number this action call plans, `None` on extract), `max_iterations`, `recall` (whether `read_iteration` is offered) and `measure(items)`, which estimates the tokens of the whole request with `items` as its view. Return a list of:
+
+- `Keep(n)`, iteration `n` as it was.
+- `Replace(n, reasoning=..., code=..., output=...)`, iteration `n` with the parts you give replaced.
+- `Synthetic(label, reasoning, code, output)`, an event no iteration produced, such as a summary. `label` is shown in place of the iteration label. Action calls only.
+
+Leave an iteration out to drop it from this call. Kept and replaced iterations appear in increasing order, each at most once. The extract call numbers its steps by position, so a view there must show every iteration in order and may only keep or replace them.
+
+The policy must be synchronous. If it raises or returns a view that breaks these rules, or `turn_note` raises or returns something other than a string or `None`, the kit writes a `view_error` event and the run ends with `HistoryViewError`, without a retry: the same history would fail the same way. A policy whose `describe()` cannot be written as JSON is refused before the run starts.
+
+A policy may call an LM, for a summary for example. The trace stores the text it returned, never a way to compute it again, so its records still rebuild after the policy changes. Bump `version` when the rule changes, so a dataset can tell runs apart. The policy and the note run inside the planner call, so the LM usage they spend is counted in that call's `usage`, and your own callbacks see their calls too.
+
+### What the trace records
+
+- `rlm_setup.history_view`: the policy's `name`, `version` and `params`, and `patches`, each distinct replacement text once per trajectory.
+- On each `main_step` and on `extract` whose view was not every iteration in full: `view`, a list of `{"keep": [first, last]}` runs, `{"turn": n, "patch": k}` for a replaced iteration and `{"patch": k}` for a synthetic event, where `k` indexes `patches`; and `turns_finished`, how many iterations had finished. `history_len` counts the events actually sent.
+- `turn_note` on the call that carried one, with the note's text. That call's signature includes the `turn_note` field, so its `signature` is recorded on the call.
+- `view_error` when the policy or the note failed: `hook` (`policy` or `turn_note`), `policy`, `version`, `role`, `iteration` and `error`.
+
+`export_sft_turns(render="adapter")` rebuilds each call from its recorded view, never by running the policy again, and checks the result against `messages_sha256`. One record per call, so a dataset holds both whole and compacted histories, each exactly as the model saw it.
+
+### Moving from a wrapper around `generate_action.acall`
+
+A wrapper that rewrites the history inside `generate_action.acall` or `extract.acall` changes the request outside the trace's record, so its calls export as `verified: False`. To move it onto the kit:
+
+1. Delete the wrapper. Put the rewrite rule in a `HistoryPolicy.view` that returns `Keep`, `Replace` and `Synthetic` items, or use `KeepLatest` or `TokenBudget` if one of them is the rule you had.
+2. Move any per-call message the wrapper injected into `turn_note`. It is recorded and shown only on that call.
+3. Remove any recall tool of your own. `read_iteration` replaces it, and its numbering matches the compacted notes.
+4. Read the new fields above (`history_view`, `view`, `turns_finished`, `turn_note`, `view_error`). A trace written with a view needs rlm-harness 2.1.0 or later to render; an earlier version reads it but reports those calls as `verified: False`.
+
 ## Re-rendering what the model was sent
 
 Each iteration sends one request from `generate_action`, and when the iteration budget runs out, one more from `extract`. The configured adapter (`RLM_ADAPTER`, `json` by default) formats each request from three inputs: the predictor's signature as the adapter received it, its demos, and that call's values. An action call is a multi-turn chat: dspy hands the planner a `dspy.History` with one event per earlier turn, which the adapter writes as three messages (the user message that turn was shown, its reply, and a user message with its REPL output) before the current turn's user message. An extract call is a system and a user message holding the `REPLHistory`. A dataset built from `main_step`'s `{reasoning, code, output}` alone has to invent a chat format of its own, and the model is never served that format. The trace keeps the three inputs, and `export_sft_turns(render="adapter")` returns the request itself.
@@ -2626,11 +2692,13 @@ Every field below is optional payload. A trace written before 1.25.0 has none of
 - `tools`, each with the `name`, `desc` and `args` dspy documents to the model. The rendered tool documentation itself is part of the action instructions.
 - `predictors.action` and `predictors.extract`: each signature as `Adapter.format` received it, its `instructions` and its `fields` in order (`name`, `io`, `type`, the type facts an adapter reads, and `extra` with `desc`, `prefix`, `constraints` and dspy's own markers), plus a `sha256`. For the planner that is `history` (kind `history`), `variables_info`, `iteration`, `plan` (kind `reasoning`, marked with `__dspy_reasoning_field: "reasoning"`, the name the trajectory keeps) and `code`. The instructions are the ones the call used, so a run under `compiled_instructions` records the optimizer's text.
 - `attempt`, and `run_tag` when set.
+- `history_view` (2.1.0), when the task set a history policy: see "Changing what the planner sees".
 
 Each `main_step` adds:
 
 - `iteration`, the exact `"k/N"` string sent.
 - `history_len`, how many earlier turns the call was shown: the events of the action's `dspy.History`, counted when the call is formatted.
+- `view`, `turns_finished` and `turn_note` (2.1.0), when a history policy or a turn note shaped the call: see "Changing what the planner sees". Under a view, `history_len` counts the events sent, not the iterations finished.
 - `messages_sha256`, of the OpenAI-style messages of the `Prompt` the adapter produced, and `signature_sha256`. On the Chat Completions route that is the request body's `messages`; `use_developer_role` or the Responses API change the wire, not the hash.
 - `completion`, the reply's text as the engine returned it, and `reasoning_content` when the reply carried a reasoning channel.
 - `max_output_chars`, only when the cap a turn's output was shown under differs from the run's.

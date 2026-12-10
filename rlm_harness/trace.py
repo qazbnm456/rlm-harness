@@ -100,6 +100,11 @@ EVENT_RLM_SETUP = "rlm_setup"
 #: `outputs`, the parsed output fields as JSON in signature order. `final.payload.extract` says
 #: whether the fallback ran, so this event's absence only means something beside it.
 EVENT_EXTRACT = "extract"
+#: The task's history policy or turn note raised, or the policy returned a view the kit cannot send
+#: (2.1.0, additive in v2). Written when it happens, before the run ends with `HistoryViewError`:
+#: `hook` (`policy` or `turn_note`), `policy`, `version`, `role`, `iteration` (the action call's
+#: number, `None` on extract) and `error`. The run is not retried.
+EVENT_VIEW_ERROR = "view_error"
 
 _active: ContextVar[TraceRecorder | None] = ContextVar("rlm_harness_recorder", default=None)
 

@@ -1429,3 +1429,44 @@ def test_every_runtime_option_dspy_takes_is_refused_by_the_kit():
     beside the inputs. Each would change what runs without the trace or the kit's guards seeing it,
     so each needs a reason in `RLM_RUNTIME_OPTIONS_REFUSED`."""
     assert set(_dspy_compat.RLM_RUNTIME_OPTIONS_REFUSED) == _dspy_compat.runtime_option_names()
+
+
+def test_a_call_transform_sees_both_call_paths_and_keeps_the_predictor():
+    """`install_call_transform` is what a history view rides on. dspy's `Module.__call__` and `acall`
+    reach the instance's `forward` and `aforward` AFTER the callbacks fire, so the transform must see
+    both paths, the predictor must stay the same object (the trace finds its role by identity), and
+    the call must still reach the LM with the transformed inputs."""
+    import asyncio
+    import json
+
+    import dspy
+    from dspy.utils.dummies import DummyLM
+
+    from rlm_harness import _dspy_compat
+
+    predictor = dspy.Predict("question -> answer")
+    seen = []
+
+    def transform(kwargs):
+        seen.append(kwargs["question"])
+        return {**kwargs, "question": kwargs["question"].upper()}
+
+    from dspy.utils.callback import BaseCallback
+
+    class _Sent(BaseCallback):
+        def __init__(self) -> None:
+            self.requests: list[str] = []
+
+        def on_lm_start(self, call_id, instance, inputs):
+            self.requests.append(json.dumps(inputs.get("prompt"), default=str))
+
+    sent = _Sent()
+    before = id(predictor)
+    _dspy_compat.install_call_transform(predictor, transform)
+    lm = DummyLM([{"answer": "a"}, {"answer": "b"}])
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(), callbacks=[sent]):
+        assert predictor(question="sync").answer == "a"
+        assert asyncio.run(predictor.acall(question="async")).answer == "b"
+    assert seen == ["sync", "async"] and id(predictor) == before
+    assert len(sent.requests) == 2
+    assert "SYNC" in sent.requests[0] and "ASYNC" in sent.requests[1]

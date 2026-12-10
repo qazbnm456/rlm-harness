@@ -67,6 +67,8 @@ def test_the_event_type_SET_is_closed(monkeypatch):
         # exact request instead of a converter inventing a chat format the model is never served.
         "EVENT_RLM_SETUP",
         "EVENT_EXTRACT",
+        # 2.1.0: the task's history policy failed, recorded before the run ends without a retry.
+        "EVENT_VIEW_ERROR",
     }
 
 
@@ -104,8 +106,9 @@ def test_event_type_strings_are_frozen():
         T.EVENT_COMPILED_INSTRUCTIONS,
         T.EVENT_RLM_SETUP,
         T.EVENT_EXTRACT,
+        T.EVENT_VIEW_ERROR,
     ) == ("run_start", "main_step", "sub_call", "tool_call", "final", "result", "run_end",
-          "api_rounds", "compiled_instructions", "rlm_setup", "extract")
+          "api_rounds", "compiled_instructions", "rlm_setup", "extract", "view_error")
 
 
 def test_a_v1_trace_still_reads_because_nothing_validates_the_schema(tmp_path):
