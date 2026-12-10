@@ -4,15 +4,15 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
-## [Unreleased]
+## [2.1.0] - 2026-12-10
 
 A task can now change what each planner call is shown of its earlier iterations, and the trace records what was sent, so the export still rebuilds every request byte for byte. Type checkers see the lazily exported names as their real types.
 
 ### Added
 
 - **`RLMTask.history_policy`** (or `history_policy=` on the constructor): a `HistoryPolicy` picks, before every `generate_action` and `extract` call, which finished iterations to show and how, for that call only. dspy's own history stays complete. Two are built in: `KeepLatest(keep, block)` keeps the latest `keep` iterations whole and compacts older ones in whole blocks, so the start of the request changes once per block. `TokenBudget(max_tokens, keep, block, counter)` fits the whole request, measured as it would be sent, compacting the oldest iterations first. A compacted iteration keeps its reasoning and shows one-line notes, carrying its number, in place of its code and output.
-- **`read_iteration(n)`**, a tool added whenever a policy is set. It returns iteration `n` in full, also one the view compacted or left out. `n` is the `N` of the iteration's `N/max` label.
-- **`RLMTask.turn_note(call, turns)`**: override it to send a note on one call, in a `turn_note` input field the request describes as information rather than an instruction. Later calls do not see it.
+- **`read_iteration(n)`**, a tool added whenever a policy is set. It returns iteration `n` in full, including one the view compacted or left out. `n` is the `N` of the iteration's `N/max` label.
+- **`RLMTask.turn_note(call, turns)`**: override it to send a note with one call, in a `turn_note` input field the request describes as information rather than an instruction. Later calls do not see it.
 - **`Keep`, `Replace`, `Synthetic`, `Turn`, `ViewCall`, `compact_turn` and `HistoryViewError`** for writing a policy of your own. A view keeps, replaces or adds events and leaves others out. On the extract call it must show every iteration in order, because extract numbers its steps by position.
 - **Trace fields, additive within `rlm-harness/trace/v2`**: `rlm_setup.history_view` (the policy's `name`, `version`, `params`, and each distinct replacement text once as `patches`), `view` and `turns_finished` on each call a view changed, `turn_note` on a call that carried one, and a new `view_error` event. `export_sft_turns(render="adapter")` rebuilds a viewed call from its recorded view, never by running the policy again, and verifies it against `messages_sha256`. rlm-harness 2.0.x reads these traces and reports the calls a view or a note changed as `verified: False`.
 
