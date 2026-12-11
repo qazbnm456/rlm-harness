@@ -2610,7 +2610,7 @@ deliberately unchanged.
 dspy shows every planner call each earlier iteration in full, so a long run can outgrow the model's context window partway through. A task changes what each call is shown with two declarations on `RLMTask`, and the kit records what they sent so `export_sft_turns(render="adapter")` still rebuilds each request byte for byte:
 
 - `history_policy`, a `HistoryPolicy` that picks, before every `generate_action` and `extract` call, which finished iterations to show and how. It applies to that call only: dspy's own history stays complete, and the next call starts from it again.
-- `turn_note`, a method that returns a note for one call, or `None`. The note goes into that call's user message as a `turn_note` input field, which the request describes as information rather than an instruction. Later calls do not see it.
+- `turn_note`, a method that returns a note for one call, or `None`. The note goes into that call's user message as a `turn_note` input field, which the request describes as information rather than an instruction. Adding the field changes that call's signature, and the system message lists the signature's fields, so a call with a note begins differently from a call without one, and the two share no cached prefix. Return a note on every action call or on none. Later calls do not see a note.
 
 ```python
 from rlm_harness import KeepLatest, RLMTask, TokenBudget
@@ -2635,9 +2635,13 @@ class Investigate(RLMTask):
 
 A compacted iteration keeps its reasoning, and its code and output are replaced by one-line notes that carry its number: `# iteration 3: code hidden (12 lines). read_iteration(3) returns it.` and `[iteration 3: output hidden (4,210 chars). read_iteration(3) returns it.]`. `compact_turn(turn, call)` builds that replacement for a policy of your own.
 
+A policy shortens the request at a cost to the prefix cache. Without one, every request begins with the whole of the previous one, which is the most a server's prefix cache can reuse. A compaction rewrites the history from the first compacted iteration on, so the call that makes it reuses only what comes before that iteration. `block` sets how often that happens. Setting a policy also changes the system message once, because it adds `read_iteration` to the tools.
+
 ### `read_iteration`
 
 Setting a policy adds one tool, `read_iteration(n)`, which returns iteration `n` in full: its reasoning, code and output. It works for an iteration the view compacted and for one it left out, because the kit keeps the full history. `n` is the `N` of the `N/max` label each iteration was shown with, the same number the compacted notes carry. The extract call has no tools, so its notes do not mention the tool.
+
+The tool runs inside the current iteration's code, so a call spends no iteration and no LM call, and the model sees only what the code prints, cut to `max_output_chars` like any output. Each call is recorded as a `tool_call` event with `tool: "read_iteration"`, `args: {"n": n}`, and `ok: False` when no finished iteration has that number. `export_actions` and `compute_run_facts` count it with the task's own tools; filter on `tool` to leave it out. Because the tool counts among the tools a `compiled_instructions` artifact is checked against, an artifact saved without a policy is refused under one: compile it again with the policy set.
 
 ### Writing a policy
 
@@ -2660,7 +2664,7 @@ A policy may call an LM, for a summary for example. The trace stores the text it
 - `turn_note` on the call that carried one, with the note's text. That call's signature includes the `turn_note` field, so its `signature` is recorded on the call.
 - `view_error` when the policy or the note failed: `hook` (`policy` or `turn_note`), `policy`, `version`, `role`, `iteration` and `error`.
 
-`export_sft_turns(render="adapter")` rebuilds each call from its recorded view, never by running the policy again, and checks the result against `messages_sha256`. One record per call, so a dataset holds both whole and compacted histories, each exactly as the model saw it.
+`export_sft_turns(render="adapter")` rebuilds each call from its recorded view, never by running the policy again, and checks the result against `messages_sha256`. One record per call, so a dataset holds both whole and compacted histories, each exactly as the model saw it. The default `render=None` builds each record's history from the full reasoning, code and output of every earlier `main_step`, so under a policy it is not what the model saw from the first compacted call on, and it carries no turn note. Export a run under a policy with `render="adapter"`.
 
 ### Moving from a wrapper around `generate_action.acall`
 

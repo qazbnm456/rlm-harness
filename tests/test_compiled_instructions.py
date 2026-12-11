@@ -190,6 +190,15 @@ def test_a_state_compiled_against_a_different_toolset_is_refused(tmp_path):
         _task(tmp_path, compiled_instructions=str(path))._build_rlm()
 
 
+def test_a_state_compiled_without_a_history_policy_is_refused_under_one(tmp_path):
+    """A policy adds the `read_iteration` tool, so it changes the toolset the artifact describes."""
+    from rlm_harness import KeepLatest
+
+    path = _compile_like_an_optimizer(tmp_path, lambda s: WHOLESALE)
+    with pytest.raises(ValueError, match="read_iteration"):
+        _task(tmp_path, compiled_instructions=str(path), history_policy=KeepLatest(4))._build_rlm()
+
+
 def test_a_state_compiled_for_another_task_is_refused(tmp_path):
     """Two tasks sharing a toolset is the ordinary shape, so the tool check is not a task check.
 

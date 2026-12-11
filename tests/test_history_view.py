@@ -233,6 +233,19 @@ def test_a_turn_note_reaches_only_its_own_call_and_is_rebuilt(tmp_path):
     _assert_parity(events, requests)
 
 
+def test_a_turn_note_changes_the_system_message_of_its_call(tmp_path):
+    """The note's field is declared in the signature, which the system message lists, so a call
+    with a note and a call without one start differently and do not share a cached prefix."""
+    task = lambda: _Noted(interpreter=ScriptedInterpreter(["a", "b", "c"]))
+    _, requests = _run(tmp_path, task, iterations=3)
+
+    system = [r[0] for r in requests[:3]]
+    assert all(m["role"] == "system" for m in system)
+    assert system[0] == system[2]
+    assert system[1] != system[0]
+    assert "turn_note" in system[1]["content"] and "turn_note" not in system[0]["content"]
+
+
 def test_token_budget_measures_the_whole_request_it_sends(tmp_path):
     seen = []
 
