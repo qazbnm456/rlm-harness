@@ -4,6 +4,15 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.1.1] - 2026-12-11
+
+`ClaudeAgentLM` no longer lets the connectors of the user's claude.ai account into its calls, and the guide says what a history policy costs and changes.
+
+### Fixed
+
+- **`ClaudeAgentLM` loads no MCP server, the connectors of the user's claude.ai account included.** `setting_sources=[]` keeps the user's settings and MCP servers out of a call but does not reach those connectors, which the CLI could load on its own and describe to the model from a call's second round on. Every call now passes `--strict-mcp-config` with no `--mcp-config`, through `extra_args`, which the `subscription` extra's floor (`claude-agent-sdk` 0.1.61) already supports. Only the subscription route changes.
+- **The guide's history policy section says what a policy costs and changes**: a compaction costs the prefix cache, a turn note changes its call's system message, `read_iteration` is recorded and counted as a tool call and changes the toolset a `compiled_instructions` artifact is checked against, and `export_sft_turns(render=None)` does not export what the model saw under a policy.
+
 ## [2.1.0] - 2026-12-10
 
 A task can now change what each planner call is shown of its earlier iterations, and the trace records what was sent, so the export still rebuilds every request byte for byte. Type checkers see the lazily exported names as their real types.
