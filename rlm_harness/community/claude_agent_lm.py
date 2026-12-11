@@ -7,7 +7,8 @@ way dspy calls a custom LM. Each LM call is one stateless `query()` through the 
 subscription login: the officially sanctioned path for individual subscribers, as opposed
 to the blocked OAuth-token-against-the-API routes. Every call is a pure completion: no
 agent loop, no tools, no filesystem access, no settings leakage (`tools=[]`,
-`setting_sources=[]`), so rlm-harness's sandbox stays the only place code runs. `max_turns` is
+`setting_sources=[]`, `--strict-mcp-config`), so rlm-harness's sandbox stays the only place code
+runs. `max_turns` is
 1 for a plain completion, 8 when structured `output_format` needs the SDK's extra validation
 round.
 
@@ -479,7 +480,11 @@ class _ClaudeAgentCall:
             system_prompt=system_prompt,
             # A PURE completion: `tools=[]` empties the toolset (`allowed_tools` would merely
             # auto-approve, not restrict) and `setting_sources=[]` so the user's CLAUDE.md /
-            # settings / MCP servers never leak into RLM planner calls. max_turns caps the agent
+            # settings / MCP servers never leak into RLM planner calls. `setting_sources=[]` does
+            # not reach the connectors of the user's claude.ai account, which the CLI loads on its
+            # own and announces to the model in later rounds; `--strict-mcp-config` with no
+            # `--mcp-config` loads no MCP server at all. It goes through `extra_args` because the
+            # SDK's `strict_mcp_config` field is newer than the extra's floor. max_turns caps the agent
             # loop: 1 for a plain completion (the sub-LM seat), a generous 8 when output_format is
             # set: the SDK's structured-output step spends turns BEYOND the model's own answer (a
             # reformat/validation round), and a complex RLM planner call exhausted a tight cap of 2
@@ -490,6 +495,7 @@ class _ClaudeAgentCall:
             max_turns=8 if output_format else 1,
             output_format=output_format,
             setting_sources=[],
+            extra_args={"strict-mcp-config": None},
             env={"CLAUDE_CODE_MAX_RETRIES": "2"},
             cwd=self._cwd,
         )
