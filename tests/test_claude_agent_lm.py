@@ -678,12 +678,15 @@ def test_a_completion_grants_the_sdk_no_tools_and_leaks_no_settings(sdk_returnin
 
     `tools=[]` empties the toolset (`allowed_tools` would merely auto-approve) and
     `setting_sources=[]` keeps the user's CLAUDE.md, settings and MCP servers out of a planner
-    call. Both are load-bearing claims made in prose elsewhere; this is what makes them pins.
+    call, and `--strict-mcp-config` keeps out the connectors of the user's claude.ai account, which
+    `setting_sources` does not reach. All three are load-bearing claims made in prose elsewhere; this is what makes them pins.
     """
     sdk = sdk_returning({"input_tokens": 1, "output_tokens": 1})
     _complete(rlm_harness.ClaudeAgentLM("sonnet"))
     assert sdk.captured_options["tools"] == [], "the SDK was handed a toolset"
     assert sdk.captured_options["setting_sources"] == [], "the user's settings could leak in"
+    assert sdk.captured_options["extra_args"] == {"strict-mcp-config": None}, (
+        "the claude.ai account's connectors could load into the call")
     assert sdk.captured_options["env"] == {"CLAUDE_CODE_MAX_RETRIES": "2"}, "the CLI retry ladder moved"
     assert sdk.captured_options["model"] == "sonnet"
 
