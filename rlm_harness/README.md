@@ -27,7 +27,8 @@ pitch, the quickstart, and installation: start at the
 | `optimize.py` | GEPA harness: `compile_task`, `audit_instruction`, `trainset_from_traces`. |
 | `sub_lm.py` | Every sub-LM escalation is traced as a `sub_call` automatically (1.7.0). `intercept_sub_lm`: wrap the RLM's sub-LM to ADD a deterministic validate/post-process pipeline; `model_as_tool` for LM-decided multi-model routing. |
 | `skills.py` | `load_skills_as_tools`: expose a Skills directory to the RLM as tools. |
-| `trace.py` | `TraceRecorder`: unified append-only JSONL trajectory (main steps + sub-LM + tool calls). |
+| `trace.py` | `TraceRecorder`: unified append-only JSONL trajectory (main steps + sub-LM + tool calls). `record_correction` / `record_correction_check`: who changed, repaired, judged or rejected the model's output, located by the kit. |
+| `provenance.py` | `run_corrections`: a run's corrections and checks read back, with the repairs the kit derives from per-call fields; see "Recording corrections". |
 | `replay.py` | Reconstruct/replay a recorded run using recorded tool outputs. |
 | `dataset.py` | `export_sft_turns` / `export_rl` / `export_actions` (turn traces into training datasets (`export_sft_turns` = per-root-turn SFT, the RLM recipe of arXiv 2512.24601; `render="adapter"` re-renders the exact request each planner call was sent, see "Re-rendering what the model was sent"; `export_counterfactual_extracts` builds extract-fallback samples from runs that ended by SUBMIT); `run_label_bundle`) carry per-run LABEL surfaces beside the trajectory. |
 | `prompt_record.py` | What each `generate_action` / `extract` call was shown, as JSON (`describe_signature`, `messages_sha256`), and the re-render behind `export_sft_turns(render="adapter")`. dspy-free at module top. |
@@ -2726,7 +2727,8 @@ records = export_sft_turns(group_by_run(load_events("trace.jsonl")), render="ada
 #  assistant: {role: "assistant", content},
 #  assistant_source: "completion"|"rendered",
 #  verified: True|False|None,
-#  reasoning_content?, usage?, run_tag?, attempt?, parse_wrapped?}
+#  provenance: {known, turn, attempt, other_attempts, artifact, run, checks},
+#  reasoning_content?, usage?, run_tag?, attempt?, parse_wrapped?, call_key?}
 ```
 
 - `messages` is rebuilt rather than stored, as OpenAI-style dicts: a multi-turn chat for an action call. Each earlier turn is rebuilt from this trajectory's `main_step` entries the way dspy builds its history event (`build_repl_event` with that turn's iteration label and a `REPLEntry` of its reasoning, fence-stripped code and output, truncated at that turn's `max_output_chars`), which keeps the trace linear in its turn count. `verified` compares the result with `messages_sha256`: `True` means it is the request that was sent, `False` means it is not, and `None` means no hash was recorded. `strict=True` raises on `False`.
@@ -2751,6 +2753,7 @@ records = export_counterfactual_extracts(group_by_run(load_events("trace.jsonl")
 #  assistant_source: "counterfactual_submit",
 #  verified: None,
 #  counterfactual: {submit_turn, cut_back, target_source: "final.outputs"|"final_repr"|"result"},
+#  provenance: {...},
 #  run_tag?, attempt?}
 ```
 
@@ -2797,6 +2800,111 @@ with open("sft.jsonl", "w", encoding="utf-8") as out:
 ```
 
 `RLMTask(run_tag="...")` is stamped on `rlm_setup`, every `main_step` and `extract`, for grouping a corpus by model, budget or experiment arm. The kit never reads it.
+
+## Recording corrections (`provenance.py`)
+
+A trainer needs to know which model replies something else changed, repaired, judged or rejected: a validator's feedback, an application's clean-up of the answer, a person's edit. The kit records those facts with their location and adds the repairs it already knows about. It applies no policy: which corrections disqualify a target is the trainer's decision.
+
+### Writing one
+
+```python
+from rlm_harness import record_correction, record_correction_check
+
+def validate(draft: str) -> str:
+    """Check a draft. Returns a verdict."""
+    problem = check(draft)
+    if problem:
+        record_correction(actor="validator", kind="validation_feedback", reason=problem.code,
+                          applied=False)
+        return f"Validation failed: {problem.message}"
+    return "ok"
+
+class Answer(RLMTask):
+    ...
+    async def arun(self, **inputs):
+        result = await super().arun(**inputs)
+        record_correction_check(actor="application", completed=False, scope="artifact",
+                                artifact="answer")
+        if cleaned(result) != result:
+            record_correction(actor="application", kind="content_change", reason="follow_ups",
+                              applied=True, scope="artifact", artifact="answer.follow_ups")
+        record_correction_check(actor="application", completed=True, scope="artifact",
+                                artifact="answer")
+        return result
+```
+
+- `actor`, `kind` and `reason` are open codes of letters, digits and `_.:-`, at most 64 characters. Suggested actors are `model`, `adapter`, `validator`, `application` and `human`; suggested kinds are `format_repair`, `content_change`, `validation_feedback`, `display_normalization` and `output_rejection`. `reason` is the stable code a program filters on.
+- `applied=True` means a value carried forward (into the next request, the executed code, the returned output or the artifact) differs from what the model produced. `applied=False` means nothing the model produced was replaced: feedback, a rejection, or a projection that would change a value if it were shown. Put such a stage in `detail`, for example `{"stage": "display_projection", "would_change": true}`.
+- `detail` is optional JSON metadata of at most 2048 characters. Never put the corrected text in it: the trace already holds what the model wrote.
+- Each call writes a `correction` event and changes nothing else. `completion`, `reasoning_content`, `messages_sha256` and every earlier event stay as they were.
+- It returns the event, or `None` when nothing was written: there is no active recorder, or the recorder is closed. `strict=True` raises `RuntimeError` instead, and `recorder=` names a recorder to use. Invalid arguments raise `ValueError` or `TypeError` either way.
+
+### Where it points
+
+The kit decides the location when the event is written, and never infers it later from order, `step_id` or time.
+
+- During a planner call, or the REPL execution of the code it returned, a correction is `turn` scope. It carries the attempt and the call's `call_key` (`action:0`, `action:1` and so on, and `extract:0`), which the same call's `main_step` or `extract` event also carries. A validator that runs in turn 3's code is turn 3's correction. Turn 4, which reads the verdict and fixes the draft, gets no correction of its own.
+- Elsewhere inside an attempt it is `attempt` scope. After the run returns, including in an `arun` override after `await super().arun(...)`, it is `run` scope, and never the last call's.
+- `scope="artifact"` with `artifact="answer.follow_ups"` is for something the application made from the run. A SUBMIT can draw on variables from many turns, so an artifact is never pinned to one.
+- A thread started by hand inherits no context, so it has no recorder and no location. Pass `recorder=` and the correction is `run` scope. dspy's sub-LM worker threads copy the context and keep the turn.
+- A requested `turn` or `attempt` scope the kit cannot establish is recorded at the scope it can, with `requested_scope` beside it.
+- Each attempt numbers its calls from zero. A correction from an attempt whose turns did not reach the trace keeps that attempt's number and never matches the exported turns.
+
+### Checking, and what absence means
+
+A run with no `correction` event is not a clean run unless something checked it. `record_correction_check(actor=..., completed=...)` writes a `correction_check` event. Record `completed=False` when a check starts and `completed=True` when it ends, and an interrupted check reads as incomplete. Every `run_start` from 2.2.0 carries `provenance: 1`, which separates the cases:
+
+| What the trace holds | What it means |
+|---|---|
+| no `run_start.provenance` | written before 2.2.0: unknown |
+| `provenance`, no check by that actor | that actor did not record checks: unknown for it |
+| a check with `completed: false` and no later `true` | the check was interrupted |
+| a completed check and no correction from that actor | checked, nothing to correct |
+| a completed check and corrections | checked and corrected |
+
+### Reading them
+
+`run_corrections(events)` returns one run's `{"known", "corrections", "checks"}`; `run_corrections_by_run` reads a file of several runs. Each correction has `source: "recorded"`, or `source: "derived"` with `derived_from` for a repair the kit read from a call's own fields:
+
+- `parse_wrapped` gives `adapter` / `format_repair` / `brace_wrap`. The field stays where it was.
+- `code_raw` gives `adapter` / `format_repair` / `code_fence_strip`: dspy ran the code without the fences the model wrote around it.
+
+These come from per-call fields, so a trace from before 2.2.0 still lists them, beside `known: false`. `assistant_source: "rendered"` and `verified` stay fields of their own, because they describe the export, not the run.
+
+`export_sft_turns(render="adapter")` puts the grouped result on every record, with the record's `call_key` beside it:
+
+```python
+# record["provenance"]
+{"known": True,
+ "turn": [...],            # this call's corrections
+ "attempt": [...],         # this attempt's others: other calls' and attempt scope
+ "other_attempts": [...],  # attempts whose turns did not reach the export
+ "artifact": [...],
+ "run": [...],
+ "checks": [...]}
+```
+
+A planner record from `export_actions` carries `call_key` and, when there are any, its `corrections`. A record from `export_counterfactual_extracts` carries `provenance` with an empty `turn`, because no call produced it. `run_label_bundle(runs, corrections=run_corrections)` puts the per-run facts beside the trajectory.
+
+### Filtering a dataset
+
+Every record is rendered from the whole trajectory before anything is dropped, so leaving a record out never changes what another record's request holds, and each kept record still verifies against `messages_sha256`. A policy that keeps a model's own fix after validator feedback, and drops repaired and application-changed targets:
+
+```python
+def keep(rec):
+    p = rec["provenance"]
+    if not p["known"] or rec["verified"] is not True or rec["assistant_source"] != "completion":
+        return False
+    if any(c["kind"] == "format_repair" for c in p["turn"]):
+        return False
+    return not any(c["applied"] and c["actor"] in ("application", "human") for c in p["turn"])
+
+records = [r for r in export_sft_turns(runs, render="adapter") if keep(r)]
+```
+
+Whether a later turn's request still held a feedback is a fact of that record's `messages`, which a history policy may have compacted; read it there rather than assuming it from the order of turns.
+
+Recording a correction after the run has ended, such as a review of an exported dataset, is not supported yet. Keep such decisions beside the dataset, keyed by `(run_id, attempt, kind, turn)`.
 
 ## Trace utilization metrics
 

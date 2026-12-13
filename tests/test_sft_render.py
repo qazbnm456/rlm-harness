@@ -122,11 +122,12 @@ def _assert_parity(records, requests):
     for rec, real in zip(records, requests, strict=True):
         # The record shape is a contract a trainer keys on (docs: `export_sft_turns`); the optional
         # keys are the ones a run may or may not produce.
+        # 2.2.0 adds `provenance` on every record and `call_key` where the call recorded one.
         assert {"run_id", "kind", "turn", "adapter", "messages", "assistant", "assistant_source",
-                "verified"} <= set(rec) <= {"run_id", "kind", "turn", "adapter", "messages",
-                                            "assistant", "assistant_source", "verified",
-                                            "reasoning_content", "usage", "run_tag", "attempt",
-                                            "parse_wrapped"}
+                "verified", "provenance"} <= set(rec) <= {
+                    "run_id", "kind", "turn", "adapter", "messages", "assistant",
+                    "assistant_source", "verified", "provenance", "reasoning_content", "usage",
+                    "run_tag", "attempt", "parse_wrapped", "call_key"}
         assert rec["messages"] == real, f"{rec['kind']} turn {rec['turn']} differs from the request"
         assert rec["verified"] is True
 

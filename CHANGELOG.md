@@ -4,6 +4,18 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.2.0] - 2026-12-13
+
+A run's trace can now say what changed, repaired, judged or rejected the model's output, where in the run that happened, and who checked, so a trainer can filter targets on facts rather than excluding whole runs.
+
+### Added
+
+- **`record_correction(actor=, kind=, reason=, applied=, scope=, artifact=, detail=)`** writes a `correction` event. `actor`, `kind` and `reason` are open codes; `applied` says whether a value carried forward differs from what the model produced. The kit decides the location when the event is written: during a planner call or the REPL execution of its code it is `turn` scope, with the attempt and the call's `call_key`; elsewhere in an attempt it is `attempt` scope; after the run returns it is `run` scope; and `scope="artifact"` names something the application made from the run. A requested scope the kit cannot establish is recorded at the one it can, with `requested_scope`. It returns `None` when there is no active or open recorder, `strict=True` raises instead, and `recorder=` names one. `detail` is JSON metadata of at most 2048 characters.
+- **`record_correction_check(actor=, completed=, scope=, artifact=)`** writes a `correction_check` event, so a checked run with nothing to correct differs from a run nobody checked, and an interrupted check from a finished one.
+- **`run_corrections(events)` and `run_corrections_by_run(events)`** read a run's corrections and checks back, and add the repairs the kit already records on each call: `parse_wrapped` as `adapter` / `format_repair` / `brace_wrap`, and `code_raw` as `adapter` / `format_repair` / `code_fence_strip`. These derived entries also come from traces written before 2.2.0.
+- **`export_sft_turns(render="adapter")` puts `provenance` on every record**: `known`, and the run's corrections grouped as this call's (`turn`), the rest of this attempt's, other attempts', `artifact` and `run`, with the run's `checks`. A record also carries its `call_key`. `export_actions` adds `call_key` and, when there are any, `corrections` to a planner record, and `export_counterfactual_extracts` adds `provenance` with an empty `turn`. The default `render=None` export is unchanged.
+- **Trace fields, additive within `rlm-harness/trace/v2`**: the `correction` and `correction_check` events, `provenance: 1` on every `run_start`, and `call_key` on each `main_step` and `extract`. A trace without `run_start.provenance` reads as `known: false`.
+
 ## [2.1.1] - 2026-12-11
 
 `ClaudeAgentLM` no longer lets the connectors of the user's claude.ai account into its calls, and the guide says what a history policy costs and changes.

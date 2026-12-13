@@ -26,9 +26,10 @@ import functools
 import inspect
 import json
 import os
+import re
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar, Token
 from typing import Any, Self
 
@@ -105,8 +106,49 @@ EVENT_EXTRACT = "extract"
 #: `hook` (`policy` or `turn_note`), `policy`, `version`, `role`, `iteration` (the action call's
 #: number, `None` on extract) and `error`. The run is not retried.
 EVENT_VIEW_ERROR = "view_error"
+#: Something other than the model changed, repaired, judged or rejected what a run produced, or
+#: decided to (2.2.0, additive in v2). Written by :func:`record_correction`: `actor`, `kind`,
+#: `reason`, `applied`, `scope` (`turn`, `attempt`, `run` or `artifact`), and the location the kit
+#: resolved for it (`attempt`, `role`, `call_key`) or the caller's `artifact`. Never a copy of what
+#: was corrected. `rlm_harness.provenance.run_corrections` reads it.
+EVENT_CORRECTION = "correction"
+#: An actor finished, or began, checking a scope for corrections (2.2.0, additive in v2). Written by
+#: :func:`record_correction_check`, so "checked, nothing to correct" differs from "never checked".
+EVENT_CORRECTION_CHECK = "correction_check"
+
+#: Written on every `run_start` from 2.2.0: this kit records `correction` events and the per-call
+#: `call_key` they are matched on. A trace without it predates both, so its provenance is unknown,
+#: never clean.
+PROVENANCE_VERSION = 1
+
+#: Where a correction can point. `turn` is one planner call and the REPL execution of its code,
+#: `attempt` one `run_with_retry` attempt, `run` the whole run, `artifact` something the application
+#: produced from the run, named by the caller.
+CORRECTION_SCOPES = ("turn", "attempt", "run", "artifact")
 
 _active: ContextVar[TraceRecorder | None] = ContextVar("rlm_harness_recorder", default=None)
+
+
+class _CallPosition:
+    """Which attempt, and which planner call within it, the current code runs under.
+
+    One object per attempt, put in :data:`_position` by ``RLMTask.arun`` and updated in place by the
+    step capture when each predictor call starts. A planner call's REPL execution runs after the call
+    returns and before the next one starts, so the position still names that call while its code
+    runs. Updated in place rather than re-set, so a context copied earlier (dspy's sub-LM worker
+    threads) sees the call that is current when it records. The variable is reset when the attempt
+    ends, so nothing recorded after the run returns is pinned to its last call.
+    """
+
+    __slots__ = ("attempt", "call_key", "role")
+
+    def __init__(self, attempt: int) -> None:
+        self.attempt = attempt
+        self.role: str | None = None
+        self.call_key: str | None = None
+
+
+_position: ContextVar[_CallPosition | None] = ContextVar("rlm_harness_call_position", default=None)
 
 
 def current_recorder() -> TraceRecorder | None:
@@ -421,6 +463,154 @@ def record_tool_call(
     return recorder.record(EVENT_TOOL_CALL, payload)
 
 
+_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+#: The largest `detail` a correction may carry, as JSON. Metadata, never a copy of the output.
+DETAIL_MAX_CHARS = 2048
+
+
+def _code(name: str, value: Any) -> str:
+    if not isinstance(value, str) or not _CODE.fullmatch(value):
+        raise ValueError(f"{name} must be 1 to 64 characters of letters, digits, '_', '.', ':' or "
+                         f"'-', not {value!r}")
+    return value
+
+
+def _detail(detail: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if detail is None:
+        return None
+    if not isinstance(detail, Mapping):
+        raise TypeError(f"detail must be a mapping, not {type(detail).__name__}")
+    out = dict(detail)
+    try:
+        text = json.dumps(out, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"detail must be plain JSON values: {exc}") from exc
+    if len(text) > DETAIL_MAX_CHARS:
+        raise ValueError(f"detail is {len(text)} characters as JSON, more than {DETAIL_MAX_CHARS}: "
+                         "record metadata about the correction, not the text it changed")
+    return json.loads(text)
+
+
+def _locate(scope: str | None, artifact: str | None) -> dict[str, Any]:
+    """The scope a record gets and the location fields that go with it.
+
+    ``None`` asks for the most specific scope the kit can establish. A requested ``turn`` or
+    ``attempt`` the kit cannot establish falls back to what it can, and ``requested_scope`` keeps
+    what was asked, so a reader never takes a guess for a location.
+    """
+    if scope is not None and scope not in CORRECTION_SCOPES:
+        raise ValueError(f"scope must be one of {CORRECTION_SCOPES} or None, not {scope!r}")
+    if scope == "artifact":
+        if not isinstance(artifact, str) or not artifact.strip() or len(artifact) > 200:
+            raise ValueError("scope='artifact' needs artifact=, a name of 1 to 200 characters")
+        return {"scope": "artifact", "artifact": artifact}
+    if artifact is not None:
+        raise ValueError("artifact= goes with scope='artifact' only")
+    if scope == "run":
+        return {"scope": "run"}
+    position = _position.get()
+    out: dict[str, Any] = {}
+    if position is not None and position.call_key is not None and scope in (None, "turn"):
+        out = {"scope": "turn", "attempt": position.attempt, "role": position.role,
+               "call_key": position.call_key}
+    elif position is not None:
+        out = {"scope": "attempt", "attempt": position.attempt}
+    else:
+        out = {"scope": "run"}
+    if scope is not None and out["scope"] != scope:
+        out["requested_scope"] = scope
+    return out
+
+
+def _writable(recorder: TraceRecorder | None, strict: bool, what: str) -> TraceRecorder | None:
+    recorder = recorder if recorder is not None else current_recorder()
+    if recorder is None or recorder._fh is None:
+        if strict:
+            state = "no active recorder" if recorder is None else "the recorder is closed"
+            raise RuntimeError(f"{what} was not recorded: {state}")
+        return None
+    return recorder
+
+
+def record_correction(
+    *,
+    actor: str,
+    kind: str,
+    reason: str,
+    applied: bool,
+    scope: str | None = None,
+    artifact: str | None = None,
+    detail: Mapping[str, Any] | None = None,
+    recorder: TraceRecorder | None = None,
+    strict: bool = False,
+) -> dict | None:
+    """Record that something other than the model changed, repaired, judged or rejected its output.
+
+    ``actor`` says who (``model``, ``adapter``, ``validator``, ``application``, ``human``), ``kind``
+    what sort of correction (``format_repair``, ``content_change``, ``validation_feedback``,
+    ``display_normalization``, ``output_rejection``) and ``reason`` the stable code a program filters
+    on. All three are open: any code of letters, digits and ``_.:-`` is accepted. ``applied`` is
+    ``True`` when a value carried forward (into the next request, the executed code, the returned
+    output or the artifact) differs from what the model produced, and ``False`` when nothing the
+    model produced was replaced: feedback, a rejection, or a projection that would change a value.
+
+    The location is the kit's, never the caller's guess. With ``scope=None`` a correction recorded
+    during a planner call or the REPL execution of its code is ``turn`` scope, carrying that call's
+    ``attempt`` and ``call_key``; one recorded elsewhere inside an attempt is ``attempt`` scope, and
+    one recorded after the run returned is ``run`` scope. Pass ``scope="artifact"`` with ``artifact=``
+    for something the application made from the run, which is never pinned to a turn. A requested
+    scope the kit cannot establish is recorded at the scope it can, with ``requested_scope``.
+
+    ``detail`` is optional JSON metadata, at most :data:`DETAIL_MAX_CHARS` characters. Never put the
+    corrected text in it; the trace already holds what the model wrote.
+
+    Returns the event, or ``None`` when nothing was written: no active recorder (or ``recorder=``
+    given), or a closed one. ``strict=True`` raises ``RuntimeError`` instead. Invalid arguments raise
+    ``ValueError`` or ``TypeError`` either way.
+    """
+    payload: dict[str, Any] = {"actor": _code("actor", actor), "kind": _code("kind", kind),
+                               "reason": _code("reason", reason)}
+    if not isinstance(applied, bool):
+        raise TypeError(f"applied must be a bool, not {type(applied).__name__}")
+    payload["applied"] = applied
+    payload.update(_locate(scope, artifact))
+    details = _detail(detail)
+    if details is not None:
+        payload["detail"] = details
+    target = _writable(recorder, strict, "the correction")
+    return None if target is None else target.record(EVENT_CORRECTION, payload)
+
+
+def record_correction_check(
+    *,
+    actor: str,
+    completed: bool,
+    scope: str | None = "run",
+    artifact: str | None = None,
+    detail: Mapping[str, Any] | None = None,
+    recorder: TraceRecorder | None = None,
+    strict: bool = False,
+) -> dict | None:
+    """Record that ``actor`` checked a scope for corrections (``completed=True``), or began to.
+
+    Without it a run with no ``correction`` event cannot be told apart from a run nobody checked.
+    Record ``completed=False`` when the check starts and ``completed=True`` when it finishes, so an
+    interrupted check reads as incomplete; a single ``completed=True`` at the end is enough when an
+    interruption does not need telling apart from a missing check. Scope and location resolve as in
+    :func:`record_correction`. Returns the event or ``None``, with ``strict`` as there.
+    """
+    payload: dict[str, Any] = {"actor": _code("actor", actor)}
+    if not isinstance(completed, bool):
+        raise TypeError(f"completed must be a bool, not {type(completed).__name__}")
+    payload["completed"] = completed
+    payload.update(_locate(scope, artifact))
+    details = _detail(detail)
+    if details is not None:
+        payload["detail"] = details
+    target = _writable(recorder, strict, "the correction check")
+    return None if target is None else target.record(EVENT_CORRECTION_CHECK, payload)
+
+
 class TraceRecorder:
     """Append-only JSONL recorder for one or more runs.
 
@@ -543,7 +733,8 @@ class TraceRecorder:
         # release's own measurement work hit.
         from . import __version__
 
-        self.record(EVENT_RUN_START, {"meta": self._meta, "rlm_harness": __version__})
+        self.record(EVENT_RUN_START, {"meta": self._meta, "rlm_harness": __version__,
+                                      "provenance": PROVENANCE_VERSION})
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

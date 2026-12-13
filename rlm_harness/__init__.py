@@ -91,6 +91,7 @@ from .metrics import (
     compute_tool_waste_by_run,
     compute_utilization_by_run,
 )
+from .provenance import run_corrections, run_corrections_by_run
 from .replay import RecordedToolProvider, load_timeline, reconstruct
 from .rubric import (
     Criterion,
@@ -108,6 +109,8 @@ from .sub_lm import SubLMValidationError, intercept_sub_lm, model_as_tool
 from .trace import (
     EVENT_API_ROUNDS,
     EVENT_COMPILED_INSTRUCTIONS,
+    EVENT_CORRECTION,
+    EVENT_CORRECTION_CHECK,
     EVENT_EXTRACT,
     EVENT_FINAL,
     EVENT_MAIN_STEP,
@@ -123,6 +126,8 @@ from .trace import (
     group_by_run,
     load_events,
     payload_cause,
+    record_correction,
+    record_correction_check,
     record_tool_call,
 )
 
@@ -168,6 +173,13 @@ __all__ = [
     "EVENT_EXTRACT",
     # 2.1.0: a history policy failed and the run ended without a retry
     "EVENT_VIEW_ERROR",
+    # 2.2.0: what changed, repaired, judged or rejected the model's output, and who checked
+    "EVENT_CORRECTION",
+    "EVENT_CORRECTION_CHECK",
+    "record_correction",
+    "record_correction_check",
+    "run_corrections",
+    "run_corrections_by_run",
     # 2.1.0: what each planner call is shown of the finished iterations (history_view.py)
     "HistoryPolicy",
     "KeepLatest",
@@ -290,7 +302,7 @@ __all__ = [
     "compute_memory_use_by_run",
 ]
 
-__version__ = "2.1.1"
+__version__ = "2.2.0"
 
 if TYPE_CHECKING:
     # The lazy names below, as type checkers and IDEs should see them. Never executed, so
