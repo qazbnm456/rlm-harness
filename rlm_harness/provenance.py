@@ -45,11 +45,36 @@ def _derived(role: str, p: dict) -> list[dict]:
         out.append({"actor": "adapter", "kind": "format_repair", "reason": "brace_wrap",
                     "applied": True, **where, "source": SOURCE_DERIVED,
                     "derived_from": "parse_wrapped"})
-    if role == "action" and p.get("code_raw") is not None:
-        out.append({"actor": "adapter", "kind": "format_repair", "reason": "code_fence_strip",
-                    "applied": True, **where, "source": SOURCE_DERIVED,
-                    "derived_from": "code_raw"})
+    if role == "action":
+        repair = _code_repair(p.get("code_raw"), p.get("code"))
+        if repair is not None:
+            kind, reason = repair
+            out.append({"actor": "adapter", "kind": kind, "reason": reason, "applied": True,
+                        **where, "source": SOURCE_DERIVED, "derived_from": "code_raw"})
     return out
+
+
+def _code_repair(raw: Any, code: Any) -> tuple[str, str] | None:
+    """What dspy's fence extraction did to the code the model wrote, if it changed anything.
+
+    The kit records ``code_raw`` whenever the executed ``code`` differs from it, and dspy strips
+    surrounding whitespace before anything else, so most ``code_raw`` values differ only by a
+    trailing newline: no repair. A reply whose code is exactly what its outer fence lines enclose
+    had only those fences removed (``code_fence_strip``). Any other difference means dspy took the
+    first fenced block out of a longer text, which can sit inside the model's own string literal,
+    so what ran is not what the model wrote (``content_change`` / ``code_fence_extract``).
+    """
+    if not isinstance(raw, str) or not isinstance(code, str):
+        return None
+    raw = raw.strip()
+    if raw == code.strip():
+        return None
+    lines = raw.splitlines()
+    while len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        lines = lines[1:-1]
+    if lines != raw.splitlines() and "\n".join(lines).strip() == code.strip():
+        return "format_repair", "code_fence_strip"
+    return "content_change", "code_fence_extract"
 
 
 def run_corrections(events: Iterable[dict]) -> dict:

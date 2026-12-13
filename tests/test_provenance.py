@@ -496,3 +496,36 @@ def test_the_guides_filter_keeps_feedback_and_the_models_own_fix(tmp_path):
     records = export_sft_turns(group_by_run(events), render="adapter")
     assert [r["turn"] for r in records if keep(r)] == [0, 1, 2], (
         "feedback is applied=False, so the guide's policy keeps every turn of this run")
+
+
+def _derived_code(raw: str) -> list[tuple[str, str]]:
+    """The derived code repair for a turn whose `code` is what dspy itself runs for `raw`."""
+    from dspy.predict.rlm import _strip_code_fences
+
+    from rlm_harness.provenance import _derived
+
+    p = {"attempt": 0, "turn": 0, "call_key": "action:0", "code_raw": raw,
+         "code": _strip_code_fences(raw)}
+    return [(c["kind"], c["reason"]) for c in _derived("action", p)]
+
+
+@pytest.mark.parametrize("raw", ["x = 1\n", "\n  x = 1\ny = 2\n\n", "x = 1"])
+def test_a_whitespace_only_code_raw_is_no_repair(raw):
+    """dspy strips surrounding whitespace first, so a trailing newline is in most `code_raw`."""
+    assert _derived_code(raw) == []
+
+
+@pytest.mark.parametrize("raw", ["```python\nx = 1\n```", "```\nx = 1\ny = 2\n```\n",
+                                 "```\n```py\nx = 1\n```\n```"])
+def test_an_outer_fence_is_a_code_fence_strip(raw):
+    assert _derived_code(raw) == [("format_repair", "code_fence_strip")]
+
+
+@pytest.mark.parametrize("raw", [
+    'body = """see\n```py\ndef pair(): ...\n```\n"""\nscan(body)',  # a fence inside a string
+    "Here is the code:\n```python\nx = 1\n```",                     # text before the fence
+    "```python\nx = 1\n```\n```python\ny = 2\n```",                 # a second block dropped
+])
+def test_a_fence_taken_out_of_longer_text_is_a_content_change(raw):
+    """What ran is not what the model wrote, so it must not read as a cosmetic repair."""
+    assert _derived_code(raw) == [("content_change", "code_fence_extract")]
