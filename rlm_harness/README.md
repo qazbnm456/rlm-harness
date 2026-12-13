@@ -2896,7 +2896,7 @@ class Verdict(BaseModel):
 
 The planner reads the message as pydantic words it (`Value error, <message>`). A SUBMIT that is refused and also invalid in another way records both its refusal and one `submit_type_error`. Do not also record the refusal yourself, or it is counted twice.
 
-To find the fields that failed and the refusals among the errors, the kit parses a rejected SUBMIT's values again with dspy's own parser, so a validator on the output model runs twice for a rejected SUBMIT. Keep such validators free of side effects.
+The kit reads the fields that failed, and the refusals among their errors, from the exceptions dspy's own parse raised, and never parses a SUBMIT again. A validator on the output model runs once per SUBMIT, with a recorder or without one, so a validator with state, such as one that refuses an inconclusive answer twice and then lets it stand, behaves the same under a recorder.
 
 Each attempt also records a `correction_check` by `validator` with `detail: {"checker": "submit"}`: `completed: false` when the attempt starts and `completed: true` when it returns, so an attempt that raised leaves it incomplete. It covers dspy's SUBMIT check only, not a validator tool of your own. A trace without it predates 2.3.0, and its rejected SUBMITs read as clean targets. The extract fallback at the iteration cap, a tool's failure, and what pydantic changes silently while it accepts a value (an extra key dropped, a default filled) are not recorded.
 

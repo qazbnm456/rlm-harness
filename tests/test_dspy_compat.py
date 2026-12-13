@@ -48,7 +48,6 @@ def _clear_caches():
         _dspy_compat._lm_error_classes,
         _dspy_compat.python_fence_langs,
         _dspy_compat.forced_final_marker,
-        _dspy_compat.submit_value_parser,
     ):
         fn.cache_clear()
     yield
@@ -1479,8 +1478,15 @@ def test_dspys_submit_check_is_wrappable_and_its_parser_is_found():
     false clean one. `tests/test_submit_rejection.py` drives the control flow: dspy must call the
     instance attribute for any rejection to be recorded."""
     import dspy
+    import dspy.predict.rlm as rlm_mod
+    from dspy.primitives.code_interpreter import FinalOutput
 
-    rlm = dspy.RLM("q: str -> a: str")
-    assert _dspy_compat.wrap_submit_check(rlm, lambda result, names: None) is True
-    assert _dspy_compat.submit_value_parser() is not None
-    assert _dspy_compat.wrap_submit_check(object(), lambda result, names: None) is False
+    rlm = dspy.RLM("q: str -> a: int")
+    seen = []
+    assert _dspy_compat.wrap_submit_check(rlm, lambda *args: seen.append(args)) is True
+    assert getattr(rlm_mod.parse_value, "_rlm_harness_shim", False)
+    # dspy's check calls the module's `parse_value` once per output field: the shim sees it.
+    rlm._process_final_output(FinalOutput({"a": "not an int"}), ["a"])
+    [(_, names, parses)] = seen
+    assert names == ["a"] and len(parses) == 1 and isinstance(parses[0], Exception)
+    assert _dspy_compat.wrap_submit_check(object(), lambda *args: None) is False

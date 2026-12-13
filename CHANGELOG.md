@@ -4,6 +4,14 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.3.1] - 2026-12-13
+
+An output model's validators run once per SUBMIT again, so a validator that refuses a set number of times behaves the same under a recorder.
+
+### Fixed
+
+- **The kit no longer parses a rejected SUBMIT a second time.** 2.3.0 parsed a rejected SUBMIT's values again to find the failed fields and any `SubmitRefusal`, which ran the output model's validators twice. A validator with a refusal budget, such as one that refuses an inconclusive answer twice and then lets it stand, spent it twice per SUBMIT: a SUBMIT it should have refused was accepted, and with a budget of one the refusal was recorded as `submit_type_error` instead of under the validator's reason. The kit now reads the exceptions dspy's own parse raised, so the validators run exactly as they do without a recorder.
+
 ## [2.3.0] - 2026-12-13
 
 The kit records every SUBMIT dspy rejects, so a rejected SUBMIT never reads as a clean training target, and a task can refuse a SUBMIT under its own reason code.
