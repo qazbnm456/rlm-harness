@@ -11,6 +11,7 @@ An output model's validators run once per SUBMIT again, so a validator that refu
 ### Fixed
 
 - **The kit no longer parses a rejected SUBMIT a second time.** 2.3.0 parsed a rejected SUBMIT's values again to find the failed fields and any `SubmitRefusal`, which ran the output model's validators twice. A validator with a refusal budget, such as one that refuses an inconclusive answer twice and then lets it stand, spent it twice per SUBMIT: a SUBMIT it should have refused was accepted, and with a budget of one the refusal was recorded as `submit_type_error` instead of under the validator's reason. The kit now reads the exceptions dspy's own parse raised, so the validators run exactly as they do without a recorder.
+- **A rejection whose failed fields the kit cannot read logs a warning.** It is still recorded as `submit_type_error`, without `detail.fields`, which happens only if dspy stops parsing each field through the function the kit watches.
 
 ## [2.3.0] - 2026-12-13
 
