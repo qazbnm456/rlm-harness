@@ -22,10 +22,12 @@ dspy lazily and is cached, since the installed dspy cannot change mid-process.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import inspect
 import json
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from typing import Any
@@ -1695,16 +1697,68 @@ def dspy_minor(version: Any = None) -> tuple[int, int] | None:
         return None
 
 
-def wrap_submit_check(rlm: Any, on_reject: Callable[[Any, list[str]], None]) -> bool:
-    """Call ``on_reject(result, output_field_names)`` each time this RLM rejects a SUBMIT.
+# The outcome of each `parse_value` call dspy makes while one `_process_final_output` runs:
+# `None` for a value that parsed, the exception for one that did not. Set only inside the kit's
+# wrapper, so concurrent runs and anything else calling `parse_value` never see each other's.
+_SUBMIT_PARSES: contextvars.ContextVar[list[BaseException | None] | None] = contextvars.ContextVar(
+    "rlm_harness_submit_parses", default=None)
+_PARSE_SHIM_LOCK = threading.Lock()
+
+
+def _install_parse_shim() -> bool:
+    """Put a recording wrapper around the ``parse_value`` dspy's RLM module calls, once.
+
+    dspy parses each submitted value with the ``parse_value`` it imported into ``dspy.predict.rlm``,
+    once per output field, in field order, and keeps only the text of a failure. The shim lets the
+    kit read the exception dspy's own parse raised instead of parsing again, which would run the
+    output model's validators a second time and spend a stateful validator's budget twice. It
+    calls the original unchanged and re-raises what it raises; outside the kit's wrapper it records
+    nothing.
+    """
+    try:
+        import dspy.predict.rlm as rlm_mod
+    except ImportError:
+        return False
+    with _PARSE_SHIM_LOCK:
+        current = getattr(rlm_mod, "parse_value", None)
+        if getattr(current, "_rlm_harness_shim", False):
+            return True
+        if not callable(current):
+            return False
+        original = current
+
+        def parse_value(*args: Any, **kwargs: Any) -> Any:
+            parses = _SUBMIT_PARSES.get()
+            try:
+                value = original(*args, **kwargs)
+            except BaseException as exc:
+                if parses is not None:
+                    parses.append(exc)
+                raise
+            if parses is not None:
+                parses.append(None)
+            return value
+
+        parse_value._rlm_harness_shim = True  # type: ignore[attr-defined]
+        parse_value.__wrapped__ = original  # type: ignore[attr-defined]
+        rlm_mod.parse_value = parse_value
+        return True
+
+
+def wrap_submit_check(
+    rlm: Any, on_reject: Callable[[Any, list[str], list[BaseException | None] | None], None],
+) -> bool:
+    """Call ``on_reject(result, output_field_names, parses)`` each time this RLM rejects a SUBMIT.
 
     dspy checks a SUBMIT in ``RLM._process_final_output(result, output_field_names)``, which returns
     ``(parsed_outputs, None)`` or ``(None, error)``, and hands the error back to the planner as that
     turn's whole output. The kit wraps that method on this one instance, so concurrent runs never
     share it; the planner gets exactly the message it would without the wrapper, and an exception out
-    of ``on_reject`` is swallowed. Returns ``False``, wrapping nothing, when the method is missing,
-    which a later dspy may do: the caller then records no submit check, so the trace reads as not
-    checked rather than as checked and clean.
+    of ``on_reject`` is swallowed. ``parses`` holds the outcome of each value dspy parsed during
+    that check, in order (see :func:`_install_parse_shim`), or is ``None`` when the shim could not
+    be installed. Returns ``False``, wrapping nothing, when the method is missing, which a later
+    dspy may do: the caller then records no submit check, so the trace reads as not checked rather
+    than as checked and clean.
     """
     original = getattr(rlm, "_process_final_output", None)
     if not callable(original):
@@ -1715,16 +1769,22 @@ def wrap_submit_check(rlm: Any, on_reject: Callable[[Any, list[str]], None]) -> 
         return False
     if params[:2] != ["result", "output_field_names"]:
         return False
+    shimmed = _install_parse_shim()
 
     def checked(result: Any, output_field_names: list[str]) -> Any:
-        outcome = original(result, output_field_names)
+        token = _SUBMIT_PARSES.set([] if shimmed else None)
+        try:
+            outcome = original(result, output_field_names)
+            parses = _SUBMIT_PARSES.get()
+        finally:
+            _SUBMIT_PARSES.reset(token)
         try:
             rejected = outcome[1] is not None
         except (TypeError, IndexError):
             rejected = False
         if rejected:
             with contextlib.suppress(Exception):
-                on_reject(result, list(output_field_names))
+                on_reject(result, list(output_field_names), parses)
         return outcome
 
     rlm._process_final_output = checked
@@ -1750,14 +1810,3 @@ def submit_values(result: Any) -> Any:
     if session_var.get() is None:
         return raw
     return {name: convert(value) for name, value in raw.items()}
-
-
-@lru_cache(maxsize=1)
-def submit_value_parser() -> Callable[[Any, Any], Any] | None:
-    """The function dspy parses each submitted value with, against its output field's annotation."""
-    try:
-        import dspy.predict.rlm as rlm_mod
-    except ImportError:
-        return None
-    parser = getattr(rlm_mod, "parse_value", None)
-    return parser if callable(parser) else None

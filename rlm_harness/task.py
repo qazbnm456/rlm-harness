@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import json
 import logging
 import threading
@@ -106,15 +105,16 @@ def _record_rejection(reason: str, detail: dict[str, Any] | None) -> None:
                           applied=False, scope="turn")
 
 
-def _record_submit_rejection(signature: Any, result: Any, names: list[str]) -> None:
+def _record_submit_rejection(result: Any, names: list[str],
+                             parses: list[BaseException | None] | None) -> None:
     """Record why dspy rejected this SUBMIT, as corrections of the planner call that made it.
 
-    dspy reports a rejection only as the text it hands the planner, so the kit classifies the
-    SUBMIT again the way dspy checked it: not a dict, a missing output field, or a value that failed
-    to parse. For a parse failure it parses each value again with dspy's own parser to find the
-    fields that failed and any :class:`SubmitRefusal` among the errors, which means a validator on
-    the output model runs a second time for a rejected SUBMIT. ``detail`` holds field names, never
-    the values, which can quote the model.
+    dspy reports a rejection only as the text it hands the planner, so the kit classifies it the way
+    dspy checked: not a dict, a missing output field, or a value that failed to parse. For a parse
+    failure it reads the exception dspy's own parse raised for each field (``parses``, one entry
+    per output field in order) and finds any :class:`SubmitRefusal` among its errors. It never
+    parses again, so an output model's validators run once per SUBMIT, as they would without a
+    recorder. ``detail`` holds field names, never the values, which can quote the model.
     """
     try:
         raw = _dspy_compat.submit_values(result)
@@ -125,20 +125,22 @@ def _record_submit_rejection(signature: Any, result: Any, names: list[str]) -> N
         if missing:
             _record_rejection(SUBMIT_MISSING_FIELDS, {"fields": missing})
             return
-        parse = _dspy_compat.submit_value_parser()
-        fields = getattr(signature, "output_fields", {})
         refused: list[tuple[str, SubmitRefusal]] = []
         failed: list[str] = []
-        if parse is not None:
-            for name in names:
-                annotation = getattr(fields.get(name), "annotation", str)
-                try:
-                    parse(raw[name], annotation)
-                except Exception as exc:
-                    found, other = _refusals_in(exc)
-                    refused.extend((name, refusal) for refusal in found)
-                    if other:
-                        failed.append(name)
+        # One outcome per output field, in field order, is what dspy's check produces. Anything
+        # else means its loop changed, and the fields cannot be named.
+        if parses is None or len(parses) != len(names):
+            logger.warning("could not read which fields of a rejected SUBMIT failed (%s parse "
+                           "outcomes for %d fields); recorded as %s without them",
+                           "no" if parses is None else len(parses), len(names), SUBMIT_TYPE_ERROR)
+        else:
+            for name, exc in zip(names, parses, strict=True):
+                if exc is None:
+                    continue
+                found, other = _refusals_in(exc)
+                refused.extend((name, refusal) for refusal in found)
+                if other:
+                    failed.append(name)
         for name, refusal in refused:
             detail: dict[str, Any] = {"field": name}
             if refusal.detail:
@@ -1606,7 +1608,7 @@ class RLMTask:
         # recorder, and only where dspy's check could be wrapped: without it no check is recorded,
         # so the trace reads as unchecked rather than clean.
         submit_checked = current_recorder() is not None and _dspy_compat.wrap_submit_check(
-            rlm, functools.partial(_record_submit_rejection, getattr(rlm, "signature", None)))
+            rlm, _record_submit_rejection)
         # Two wrappers, and the ORDER is load-bearing.
         #
         # INNER (`_ensure_sub_call_recording`, 1.7.0): make the escalation record itself even when

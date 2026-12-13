@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import pickle
+from typing import ClassVar
 
 import dspy
 import pydantic
@@ -178,3 +179,41 @@ def test_submit_refusal_checks_its_codes_and_pickles():
         SubmitRefusal("no", reason="ok", detail=["not", "a", "mapping"])
     refusal = pickle.loads(pickle.dumps(SubmitRefusal("no", reason="r1", detail={"n": 1})))
     assert (str(refusal), refusal.reason, refusal.detail) == ("no", "r1", {"n": 1})
+
+
+class _Budget(pydantic.BaseModel):
+    """Refuses an inconclusive verdict `budget` times, then lets it stand: state in the validator."""
+
+    label: str
+    quote: str
+
+    budget: ClassVar[list[int]] = [0]
+
+    @pydantic.model_validator(mode="after")
+    def _decisive(self) -> _Budget:
+        if self.label == "unsure" and _Budget.budget[0] > 0:
+            _Budget.budget[0] -= 1
+            raise SubmitRefusal("be decisive", reason="inconclusive")
+        return self
+
+
+class _Budgeted(RLMTask):
+    signature = "document: str -> verdict: _Budget"
+    output_field = "verdict"
+    output_model = _Budget
+    instructions = "Classify the document."
+
+
+UNSURE = {"verdict": {"label": "unsure", "quote": "hello"}}
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_a_stateful_validator_runs_once_per_submit(tmp_path, budget):
+    """A refusal budget is spent once per SUBMIT, with a recorder as without one, and each refusal
+    is recorded under the validator's own reason."""
+    _Budget.budget[0] = budget
+    _configure(budget + 1)
+    result, events = _run(tmp_path, [UNSURE] * (budget + 1), task_cls=_Budgeted)
+    assert result.label == "unsure" and _Budget.budget[0] == 0
+    assert _rejections(events) == [("inconclusive", f"action:{i}", {"field": "verdict"})
+                                   for i in range(budget)]
