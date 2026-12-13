@@ -129,7 +129,11 @@ def _record_submit_rejection(result: Any, names: list[str],
         failed: list[str] = []
         # One outcome per output field, in field order, is what dspy's check produces. Anything
         # else means its loop changed, and the fields cannot be named.
-        if parses is not None and len(parses) == len(names):
+        if parses is None or len(parses) != len(names):
+            logger.warning("could not read which fields of a rejected SUBMIT failed (%s parse "
+                           "outcomes for %d fields); recorded as %s without them",
+                           "no" if parses is None else len(parses), len(names), SUBMIT_TYPE_ERROR)
+        else:
             for name, exc in zip(names, parses, strict=True):
                 if exc is None:
                     continue
