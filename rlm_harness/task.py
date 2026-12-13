@@ -53,7 +53,9 @@ from .sub_lm import _ensure_sub_call_recording, bind_recorder_to_sub_lm
 from .trace import (
     EVENT_COMPILED_INSTRUCTIONS,
     EVENT_VIEW_ERROR,
+    _CallPosition,
     _ensure_tool_timing,
+    _position,
     current_recorder,
     record_tool_call,
 )
@@ -203,10 +205,15 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
     :func:`_compose_capture` turns these into JSON once, for the attempt that reaches the trace.
     """
 
-    def __init__(self, roles: dict[str, Any], tracker: Any, view_state: Any = None) -> None:
+    def __init__(self, roles: dict[str, Any], tracker: Any, view_state: Any = None,
+                 position: _CallPosition | None = None) -> None:
         self._roles = [(role, predictor) for role, predictor in roles.items()]
         self._tracker = tracker
         self._view_state = view_state
+        self._position = position
+        #: Calls started per role in this attempt. A call's `call_key` is its role and that count,
+        #: taken when it STARTS, so a call that later fails still holds its key and never hands it on.
+        self._started: dict[str, int] = {}
         self._open: dict[str, Any] | None = None
         self.calls: list[dict[str, Any]] = []
 
@@ -225,8 +232,16 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
             token = _PARSE_WRAPPED.set(wrapped)
         except Exception:
             token = None
+        index = self._started.get(role, 0)
+        self._started[role] = index + 1
+        call_key = f"{role}:{index}"
+        if self._position is not None:
+            # From here until the next predictor call starts, a correction is this call's: its
+            # REPL execution runs after it returns and before the next call.
+            self._position.role = role
+            self._position.call_key = call_key
         self._open = {"role": role, "call_id": call_id, "baseline": baseline,
-                      "wrapped": wrapped, "token": token}
+                      "wrapped": wrapped, "token": token, "call_key": call_key}
 
     def on_adapter_format_start(self, call_id, instance, inputs):
         if self._open is None:
@@ -453,6 +468,10 @@ def _compose_capture(
             out["turns_finished"] = call["turns_finished"]
         if "turn_note" in call:
             out["turn_note"] = call["turn_note"]
+        if "call_key" in call:
+            # What a `correction` recorded during this call or its REPL execution names, so the
+            # export joins the two on an identity rather than on order or time.
+            out["call_key"] = call["call_key"]
         if "messages_sha256" in call:
             out["messages_sha256"] = call["messages_sha256"]
         if "completion" in call:
@@ -1550,7 +1569,11 @@ class RLMTask:
             index = attempts_started[0]
             attempts_started[0] += 1
             baseline = _dspy_compat.usage_baseline(tracker) if tracker is not None else {}
-            capture = (_StepCapture(roles, tracker, view_state)
+            # Where a `record_correction` made during this attempt points. Reset when the attempt
+            # ends, so a correction made after the run returns is never pinned to its last call.
+            position = _CallPosition(index)
+            position_token = _position.set(position)
+            capture = (_StepCapture(roles, tracker, view_state, position)
                        if recorder is not None and roles else None)
             if capture is not None:
                 attempt_calls[index] = capture.calls
@@ -1563,6 +1586,8 @@ class RLMTask:
                 captured["attempt"] = index
                 return prediction
             finally:
+                with contextlib.suppress(ValueError):
+                    _position.reset(position_token)
                 # In a `finally`, because the RAISING attempt is the entire point -- read after
                 # the call returns and its slice is lost with the exception.
                 if tracker is not None:

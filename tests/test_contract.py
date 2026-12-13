@@ -69,6 +69,9 @@ def test_the_event_type_SET_is_closed(monkeypatch):
         "EVENT_EXTRACT",
         # 2.1.0: the task's history policy failed, recorded before the run ends without a retry.
         "EVENT_VIEW_ERROR",
+        # 2.2.0: an actor changed, repaired, judged or rejected the model's output, or checked for it.
+        "EVENT_CORRECTION",
+        "EVENT_CORRECTION_CHECK",
     }
 
 
@@ -107,8 +110,11 @@ def test_event_type_strings_are_frozen():
         T.EVENT_RLM_SETUP,
         T.EVENT_EXTRACT,
         T.EVENT_VIEW_ERROR,
+        T.EVENT_CORRECTION,
+        T.EVENT_CORRECTION_CHECK,
     ) == ("run_start", "main_step", "sub_call", "tool_call", "final", "result", "run_end",
-          "api_rounds", "compiled_instructions", "rlm_setup", "extract", "view_error")
+          "api_rounds", "compiled_instructions", "rlm_setup", "extract", "view_error", "correction",
+          "correction_check")
 
 
 def test_a_v1_trace_still_reads_because_nothing_validates_the_schema(tmp_path):

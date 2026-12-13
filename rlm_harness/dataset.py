@@ -28,6 +28,8 @@ import logging
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from .provenance import _collect as _corrections_of
+from .provenance import provenance_of
 from .trace import (
     EVENT_MAIN_STEP,
     EVENT_RESULT,
@@ -251,9 +253,18 @@ def export_actions(
     for run_id, events in runs.items():
         run_reward = reward(events) if reward is not None else None
         actions = _sequenced_actions(events)
+        found = _corrections_of(list(events))
         history: list[dict] = []
         for e in actions:
             rec = _action_record(e)
+            if e["type"] == EVENT_MAIN_STEP:
+                p = e["payload"]
+                if p.get("call_key") is not None:
+                    rec["call_key"] = p["call_key"]
+                mine = provenance_of(found, attempt=p.get("attempt"), role="action",
+                                     call_key=p.get("call_key"), turn=p.get("turn"))["turn"]
+                if mine:
+                    rec["corrections"] = mine
             records.append(
                 {"run_id": run_id, "state": list(history), **rec, "reward": run_reward}
             )
@@ -402,7 +413,10 @@ def _export_rendered_turns(
         rendered, missing = render_steps(events, custom_types=custom_types, adapter=adapter)
         skipped += missing
         legacy += legacy_layout_calls(events)
+        found = _corrections_of(list(events))
         for rec in rendered:
+            rec["provenance"] = provenance_of(found, attempt=rec.get("attempt"), role=rec["kind"],
+                                              call_key=rec.get("call_key"), turn=rec["turn"])
             if strict and rec["verified"] is False:
                 raise RenderError(
                     f"run {run_id!r} {rec['kind']} turn {rec['turn']}: the re-rendered request does "
@@ -490,7 +504,10 @@ def export_counterfactual_extracts(
             events, cut_back=cut_back, custom_types=custom_types, adapter=adapter)
         skipped += missing
         legacy += legacy_layout_calls(events)
-        records.extend({"run_id": run_id, **rec} for rec in rendered)
+        found = _corrections_of(list(events))
+        records.extend({"run_id": run_id, **rec,
+                        "provenance": provenance_of(found, attempt=rec.get("attempt"))}
+                       for rec in rendered)
     if skipped:
         logger.warning(
             "export_counterfactual_extracts skipped %d record(s): SUBMIT values that could not be "
