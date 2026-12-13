@@ -4,6 +4,14 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.2.1] - 2026-12-13
+
+A `code_raw` that differs from `code` only in whitespace no longer reads as a repair, and a fenced block dspy took out of longer text reads as a content change.
+
+### Fixed
+
+- **`run_corrections` and the export derive a code repair only where dspy changed the code.** 2.2.0 derived `adapter` / `format_repair` / `code_fence_strip` from every `code_raw`. dspy strips surrounding whitespace before it looks for fences, so a reply that ends in a newline records a `code_raw`, and on real traces almost every one differed only that way: a filter that drops format repairs dropped about half of all action turns. Such a turn now has no derived correction. `code_fence_strip` is derived when dspy removed only the fence lines around the code. When dspy took the first fenced block out of a longer text (text before the fence, a second block, or a fence inside one of the model's own string literals), what ran is not what the model wrote, and the turn gets `adapter` / `content_change` / `code_fence_extract`. The trace is unchanged: `code_raw` is still recorded whenever it differs.
+
 ## [2.2.0] - 2026-12-13
 
 A run's trace can now say what changed, repaired, judged or rejected the model's output, where in the run that happened, and who checked, so a trainer can filter targets on facts rather than excluding whole runs.

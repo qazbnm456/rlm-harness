@@ -2867,7 +2867,7 @@ A run with no `correction` event is not a clean run unless something checked it.
 `run_corrections(events)` returns one run's `{"known", "corrections", "checks"}`; `run_corrections_by_run` reads a file of several runs. Each correction has `source: "recorded"`, or `source: "derived"` with `derived_from` for a repair the kit read from a call's own fields:
 
 - `parse_wrapped` gives `adapter` / `format_repair` / `brace_wrap`. The field stays where it was.
-- `code_raw` gives `adapter` / `format_repair` / `code_fence_strip`: dspy ran the code without the fences the model wrote around it.
+- `code_raw` gives `adapter` / `format_repair` / `code_fence_strip` when dspy removed only the fence lines around the model's code, and `adapter` / `content_change` / `code_fence_extract` when it took the first fenced block out of a longer text: text before the fence, a second block, or a fence inside one of the model's own string literals. In that case what ran is not what the model wrote. A `code_raw` that differs from `code` only in surrounding whitespace, which is most of them because dspy strips it first, gives nothing.
 
 These come from per-call fields, so a trace from before 2.2.0 still lists them, beside `known: false`. `assistant_source: "rendered"` and `verified` stay fields of their own, because they describe the export, not the run.
 
