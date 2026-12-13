@@ -186,8 +186,10 @@ def test_an_uncorrected_run_exports_known_and_empty(tmp_path):
     assert len(records) == 1 and records[0]["verified"] is True
     prov = records[0]["provenance"]
     assert prov["known"] is True
-    assert all(prov[k] == [] for k in ("turn", "attempt", "other_attempts", "artifact", "run",
-                                       "checks"))
+    assert all(prov[k] == [] for k in ("turn", "attempt", "other_attempts", "artifact", "run"))
+    # 2.3.0: the kit's own SUBMIT check, opened and completed, is the only check.
+    assert [(c["actor"], c["completed"], c["detail"]) for c in prov["checks"]] == [
+        ("validator", False, {"checker": "submit"}), ("validator", True, {"checker": "submit"})]
     assert records[0]["call_key"] == "action:0"
 
 
@@ -233,7 +235,7 @@ def test_artifact_and_run_corrections_after_the_run_are_never_pinned_to_the_last
     scopes = [(c["scope"], c.get("artifact"), "call_key" in c) for c in _recorded(events)]
     assert scopes == [("artifact", "answer.follow_ups", False), ("run", None, False),
                       ("artifact", "answer.text", False)]
-    [check] = _recorded(events, EVENT_CORRECTION_CHECK)
+    [check] = [c for c in _recorded(events, EVENT_CORRECTION_CHECK) if c["actor"] == "application"]
     assert check == {"actor": "application", "completed": True, "scope": "artifact",
                      "artifact": "answer"}
 
@@ -242,7 +244,7 @@ def test_artifact_and_run_corrections_after_the_run_are_never_pinned_to_the_last
         assert prov["turn"] == [] and prov["attempt"] == []
         assert [c["reason"] for c in prov["artifact"]] == ["follow_ups", "manual"]
         assert [c["reason"] for c in prov["run"]] == ["nonstandard_json"]
-        assert prov["checks"] == [check]
+        assert [c for c in prov["checks"] if c["actor"] == "application"] == [check]
 
 
 def test_a_brace_wrapped_reply_is_a_derived_correction_of_that_call_only(tmp_path):

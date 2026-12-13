@@ -121,6 +121,7 @@ from .trace import (
     EVENT_SUB_CALL,
     EVENT_TOOL_CALL,
     EVENT_VIEW_ERROR,
+    SubmitRefusal,
     TraceRecorder,
     current_recorder,
     group_by_run,
@@ -180,6 +181,8 @@ __all__ = [
     "record_correction_check",
     "run_corrections",
     "run_corrections_by_run",
+    # 2.3.0: a validator on the output model refuses a SUBMIT under its own reason code
+    "SubmitRefusal",
     # 2.1.0: what each planner call is shown of the finished iterations (history_view.py)
     "HistoryPolicy",
     "KeepLatest",
@@ -302,7 +305,7 @@ __all__ = [
     "compute_memory_use_by_run",
 ]
 
-__version__ = "2.2.1"
+__version__ = "2.3.0"
 
 if TYPE_CHECKING:
     # The lazy names below, as type checkers and IDEs should see them. Never executed, so

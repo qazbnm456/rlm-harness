@@ -1693,3 +1693,71 @@ def dspy_minor(version: Any = None) -> tuple[int, int] | None:
         return int(parts[0]), int(parts[1])
     except (IndexError, ValueError):
         return None
+
+
+def wrap_submit_check(rlm: Any, on_reject: Callable[[Any, list[str]], None]) -> bool:
+    """Call ``on_reject(result, output_field_names)`` each time this RLM rejects a SUBMIT.
+
+    dspy checks a SUBMIT in ``RLM._process_final_output(result, output_field_names)``, which returns
+    ``(parsed_outputs, None)`` or ``(None, error)``, and hands the error back to the planner as that
+    turn's whole output. The kit wraps that method on this one instance, so concurrent runs never
+    share it; the planner gets exactly the message it would without the wrapper, and an exception out
+    of ``on_reject`` is swallowed. Returns ``False``, wrapping nothing, when the method is missing,
+    which a later dspy may do: the caller then records no submit check, so the trace reads as not
+    checked rather than as checked and clean.
+    """
+    original = getattr(rlm, "_process_final_output", None)
+    if not callable(original):
+        return False
+    try:
+        params = list(inspect.signature(original).parameters)
+    except (TypeError, ValueError):
+        return False
+    if params[:2] != ["result", "output_field_names"]:
+        return False
+
+    def checked(result: Any, output_field_names: list[str]) -> Any:
+        outcome = original(result, output_field_names)
+        try:
+            rejected = outcome[1] is not None
+        except (TypeError, IndexError):
+            rejected = False
+        if rejected:
+            with contextlib.suppress(Exception):
+                on_reject(result, list(output_field_names))
+        return outcome
+
+    rlm._process_final_output = checked
+    return True
+
+
+def submit_values(result: Any) -> Any:
+    """A SUBMIT's values as ``_process_final_output`` validates them.
+
+    Inside dspy's sandbox session a value can arrive as a REPL handle, which dspy converts with its
+    private ``_from_repl`` before checking; this does the same, and returns the raw output when the
+    installed dspy has no such conversion.
+    """
+    raw = getattr(result, "output", None)
+    try:
+        import dspy.predict.rlm as rlm_mod
+    except ImportError:
+        return raw
+    session_var = getattr(rlm_mod, "_repl_session", None)
+    convert = getattr(rlm_mod, "_from_repl", None)
+    if session_var is None or convert is None or not isinstance(raw, dict):
+        return raw
+    if session_var.get() is None:
+        return raw
+    return {name: convert(value) for name, value in raw.items()}
+
+
+@lru_cache(maxsize=1)
+def submit_value_parser() -> Callable[[Any, Any], Any] | None:
+    """The function dspy parses each submitted value with, against its output field's annotation."""
+    try:
+        import dspy.predict.rlm as rlm_mod
+    except ImportError:
+        return None
+    parser = getattr(rlm_mod, "parse_value", None)
+    return parser if callable(parser) else None

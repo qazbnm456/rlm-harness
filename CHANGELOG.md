@@ -4,6 +4,21 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.3.0] - 2026-12-13
+
+The kit records every SUBMIT dspy rejects, so a rejected SUBMIT never reads as a clean training target, and a task can refuse a SUBMIT under its own reason code.
+
+### Added
+
+- **A rejected SUBMIT is a `validator` / `validation_feedback` correction of the planner call that made it**, with `applied: false` at `turn` scope. dspy checks every SUBMIT and hands a rejection back to the planner as that turn's output, and until now nothing recorded it: a trainer read the rejected SUBMIT as a clean target unless the task recorded it itself. The reason is the kit's own per check: `submit_not_dict`, `submit_missing_fields` or `submit_type_error`, with the field names in `detail` and never the values. A trainer that already drops calls with validator feedback needs no change.
+- **`SubmitRefusal(message, reason=, detail=)`**: raise it from a validator on the output model to refuse a SUBMIT under your own reason code. The planner reads the message, and the kit records the refusal under that code. A SUBMIT that is refused and also invalid in another way records both its refusal and one `submit_type_error`. To find the failed fields and the refusals, the kit parses a rejected SUBMIT again with dspy's parser, so an output model's validators run twice for a rejected SUBMIT.
+- **Each attempt records the kit's own SUBMIT check**: a `correction_check` by `validator` with `detail: {"checker": "submit"}`, `completed: false` when the attempt starts and `completed: true` when it returns. A run that was checked and had nothing rejected now differs from a run nobody checked, and a trace without the check predates 2.3.0.
+- The guide's "Recording corrections" section says to filter on `actor`, `kind`, `applied` and `scope`, and to use reason codes for counts and exceptions.
+
+### Upgrading
+
+- A task that records its own SUBMIT rejections, for example from a wrap validator on its output model, should stop doing so in the same change, or each rejection is counted twice. Raise `SubmitRefusal` for a refusal of its own instead.
+
 ## [2.2.1] - 2026-12-13
 
 A `code_raw` that differs from `code` only in whitespace no longer reads as a repair, and a fenced block dspy took out of longer text reads as a content change.
