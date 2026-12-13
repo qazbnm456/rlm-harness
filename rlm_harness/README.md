@@ -27,7 +27,7 @@ pitch, the quickstart, and installation: start at the
 | `optimize.py` | GEPA harness: `compile_task`, `audit_instruction`, `trainset_from_traces`. |
 | `sub_lm.py` | Every sub-LM escalation is traced as a `sub_call` automatically (1.7.0). `intercept_sub_lm`: wrap the RLM's sub-LM to ADD a deterministic validate/post-process pipeline; `model_as_tool` for LM-decided multi-model routing. |
 | `skills.py` | `load_skills_as_tools`: expose a Skills directory to the RLM as tools. |
-| `trace.py` | `TraceRecorder`: unified append-only JSONL trajectory (main steps + sub-LM + tool calls). `record_correction` / `record_correction_check`: who changed, repaired, judged or rejected the model's output, located by the kit. |
+| `trace.py` | `TraceRecorder`: unified append-only JSONL trajectory (main steps + sub-LM + tool calls). `record_correction` / `record_correction_check`: who changed, repaired, judged or rejected the model's output, located by the kit. `SubmitRefusal`: refuse a SUBMIT under your own reason code. |
 | `provenance.py` | `run_corrections`: a run's corrections and checks read back, with the repairs the kit derives from per-call fields; see "Recording corrections". |
 | `replay.py` | Reconstruct/replay a recorded run using recorded tool outputs. |
 | `dataset.py` | `export_sft_turns` / `export_rl` / `export_actions` (turn traces into training datasets (`export_sft_turns` = per-root-turn SFT, the RLM recipe of arXiv 2512.24601; `render="adapter"` re-renders the exact request each planner call was sent, see "Re-rendering what the model was sent"; `export_counterfactual_extracts` builds extract-fallback samples from runs that ended by SUBMIT); `run_label_bundle`) carry per-run LABEL surfaces beside the trajectory. |
@@ -2862,6 +2862,44 @@ A run with no `correction` event is not a clean run unless something checked it.
 | a completed check and no correction from that actor | checked, nothing to correct |
 | a completed check and corrections | checked and corrected |
 
+### Rejected SUBMITs
+
+dspy checks every SUBMIT before it accepts one, and hands a rejection back to the planner as that turn's output for it to try again. The kit records each rejection as a correction of the planner call whose code made the SUBMIT: actor `validator`, kind `validation_feedback`, `applied: false`, `turn` scope. A trainer that drops calls with validator feedback drops the rejected SUBMIT and keeps the turn that fixed it.
+
+| reason | dspy's check | `detail` |
+|---|---|---|
+| `submit_not_dict` | the SUBMIT was not a dict of output fields | none |
+| `submit_missing_fields` | an output field was missing | `{"fields": [...]}` |
+| `submit_type_error` | a value failed to parse against its field's type, the output model's validators included | `{"fields": [...]}` |
+| your own code | a validator on the output model raised `SubmitRefusal` | `{"field": ..., "refusal": {...}}` |
+
+`detail` holds field names, never values, which can quote the model. The turn's recorded output is dspy's message and nothing else: the planner never saw what that cell printed.
+
+To refuse a SUBMIT under your own reason code, raise `SubmitRefusal` from a validator on the output model:
+
+```python
+from pydantic import BaseModel, field_validator
+from rlm_harness import SubmitRefusal
+
+class Verdict(BaseModel):
+    label: str
+    quote: str
+
+    @field_validator("quote")
+    @classmethod
+    def _in_document(cls, quote: str) -> str:
+        if quote not in DOCUMENT:
+            raise SubmitRefusal("the quote is not in the document; print it again before SUBMIT",
+                                reason="quote_not_found")
+        return quote
+```
+
+The planner reads the message as pydantic words it (`Value error, <message>`). A SUBMIT that is refused and also invalid in another way records both its refusal and one `submit_type_error`. Do not also record the refusal yourself, or it is counted twice.
+
+To find the fields that failed and the refusals among the errors, the kit parses a rejected SUBMIT's values again with dspy's own parser, so a validator on the output model runs twice for a rejected SUBMIT. Keep such validators free of side effects.
+
+Each attempt also records a `correction_check` by `validator` with `detail: {"checker": "submit"}`: `completed: false` when the attempt starts and `completed: true` when it returns, so an attempt that raised leaves it incomplete. It covers dspy's SUBMIT check only, not a validator tool of your own. A trace without it predates 2.3.0, and its rejected SUBMITs read as clean targets. The extract fallback at the iteration cap, a tool's failure, and what pydantic changes silently while it accepts a value (an extra key dropped, a default filled) are not recorded.
+
 ### Reading them
 
 `run_corrections(events)` returns one run's `{"known", "corrections", "checks"}`; `run_corrections_by_run` reads a file of several runs. Each correction has `source: "recorded"`, or `source: "derived"` with `derived_from` for a repair the kit read from a call's own fields:
@@ -2901,6 +2939,8 @@ def keep(rec):
 
 records = [r for r in export_sft_turns(runs, render="adapter") if keep(r)]
 ```
+
+Filter on `actor`, `kind`, `applied` and `scope`, which mean the same thing in every task. Reason codes differ between tasks: use them for counts and for exceptions to the rule.
 
 Whether a later turn's request still held a feedback is a fact of that record's `messages`, which a history policy may have compacted; read it there rather than assuming it from the order of turns.
 

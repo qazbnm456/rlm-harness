@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import threading
@@ -53,14 +54,108 @@ from .sub_lm import _ensure_sub_call_recording, bind_recorder_to_sub_lm
 from .trace import (
     EVENT_COMPILED_INSTRUCTIONS,
     EVENT_VIEW_ERROR,
+    SubmitRefusal,
     _CallPosition,
     _ensure_tool_timing,
     _position,
     current_recorder,
+    record_correction,
+    record_correction_check,
     record_tool_call,
 )
 
 logger = logging.getLogger(__name__)
+
+# The kit's own reason codes for a SUBMIT dspy rejected, one per check it makes.
+SUBMIT_NOT_DICT = "submit_not_dict"
+SUBMIT_MISSING_FIELDS = "submit_missing_fields"
+SUBMIT_TYPE_ERROR = "submit_type_error"
+# `detail.checker` on the kit's own validator check, so it never reads as a consumer's.
+SUBMIT_CHECKER = "submit"
+
+
+def _refusals_in(exc: BaseException) -> tuple[list[SubmitRefusal], bool]:
+    """The consumer refusals in one field's parse error, and whether any other error is there too."""
+    if isinstance(exc, SubmitRefusal):
+        return [exc], False
+    errors = getattr(exc, "errors", None)
+    if not callable(errors):
+        return [], True
+    try:
+        entries = errors()
+    except Exception:
+        return [], True
+    found: list[SubmitRefusal] = []
+    other = False
+    for entry in entries:
+        cause = (entry.get("ctx") or {}).get("error") if isinstance(entry, dict) else None
+        if isinstance(cause, SubmitRefusal):
+            found.append(cause)
+        else:
+            other = True
+    return found, other or not entries
+
+
+def _record_rejection(reason: str, detail: dict[str, Any] | None) -> None:
+    try:
+        record_correction(actor="validator", kind="validation_feedback", reason=reason,
+                          applied=False, scope="turn", detail=detail)
+    except (TypeError, ValueError):
+        # A detail that does not fit is metadata lost, never the rejection itself.
+        record_correction(actor="validator", kind="validation_feedback", reason=reason,
+                          applied=False, scope="turn")
+
+
+def _record_submit_rejection(signature: Any, result: Any, names: list[str]) -> None:
+    """Record why dspy rejected this SUBMIT, as corrections of the planner call that made it.
+
+    dspy reports a rejection only as the text it hands the planner, so the kit classifies the
+    SUBMIT again the way dspy checked it: not a dict, a missing output field, or a value that failed
+    to parse. For a parse failure it parses each value again with dspy's own parser to find the
+    fields that failed and any :class:`SubmitRefusal` among the errors, which means a validator on
+    the output model runs a second time for a rejected SUBMIT. ``detail`` holds field names, never
+    the values, which can quote the model.
+    """
+    try:
+        raw = _dspy_compat.submit_values(result)
+        if not isinstance(raw, dict):
+            _record_rejection(SUBMIT_NOT_DICT, None)
+            return
+        missing = sorted(set(names) - set(raw))
+        if missing:
+            _record_rejection(SUBMIT_MISSING_FIELDS, {"fields": missing})
+            return
+        parse = _dspy_compat.submit_value_parser()
+        fields = getattr(signature, "output_fields", {})
+        refused: list[tuple[str, SubmitRefusal]] = []
+        failed: list[str] = []
+        if parse is not None:
+            for name in names:
+                annotation = getattr(fields.get(name), "annotation", str)
+                try:
+                    parse(raw[name], annotation)
+                except Exception as exc:
+                    found, other = _refusals_in(exc)
+                    refused.extend((name, refusal) for refusal in found)
+                    if other:
+                        failed.append(name)
+        for name, refusal in refused:
+            detail: dict[str, Any] = {"field": name}
+            if refusal.detail:
+                detail["refusal"] = refusal.detail
+            _record_rejection(refusal.reason, detail)
+        if failed or not refused:
+            _record_rejection(SUBMIT_TYPE_ERROR, {"fields": failed} if failed else None)
+    except Exception:
+        logger.warning("could not record a rejected SUBMIT", exc_info=True)
+
+
+def _record_submit_check(completed: bool) -> None:
+    try:
+        record_correction_check(actor="validator", completed=completed, scope="attempt",
+                                detail={"checker": SUBMIT_CHECKER})
+    except Exception:
+        logger.warning("could not record the SUBMIT check", exc_info=True)
 
 
 def _both_sides(theirs: Any, ours: Any) -> tuple[list[str] | None, list[str] | None]:
@@ -1507,6 +1602,11 @@ class RLMTask:
         self._view_state = None
         rlm = self._build_rlm()
         view_state = self._install_history_view(rlm)
+        # Every SUBMIT dspy rejects becomes a correction of the call that made it. Only with a
+        # recorder, and only where dspy's check could be wrapped: without it no check is recorded,
+        # so the trace reads as unchecked rather than clean.
+        submit_checked = current_recorder() is not None and _dspy_compat.wrap_submit_check(
+            rlm, functools.partial(_record_submit_rejection, getattr(rlm, "signature", None)))
         # Two wrappers, and the ORDER is load-bearing.
         #
         # INNER (`_ensure_sub_call_recording`, 1.7.0): make the escalation record itself even when
@@ -1577,11 +1677,16 @@ class RLMTask:
                        if recorder is not None and roles else None)
             if capture is not None:
                 attempt_calls[index] = capture.calls
+            if submit_checked:
+                _record_submit_check(False)
             try:
                 with _live_main_timing(recorder, (capture,) if capture is not None else ()):
                     # Inputs ONLY: the interpreter reaches dspy through the constructor factory
                     # `_build_rlm` passes, and `aforward` takes its options by keyword.
                     prediction = await rlm.aforward(**inputs)
+                if submit_checked:
+                    # Completed only when the attempt returns: a raising attempt stays incomplete.
+                    _record_submit_check(True)
                 captured["prediction"] = prediction
                 captured["attempt"] = index
                 return prediction

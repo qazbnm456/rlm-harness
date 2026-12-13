@@ -48,6 +48,7 @@ def _clear_caches():
         _dspy_compat._lm_error_classes,
         _dspy_compat.python_fence_langs,
         _dspy_compat.forced_final_marker,
+        _dspy_compat.submit_value_parser,
     ):
         fn.cache_clear()
     yield
@@ -1470,3 +1471,16 @@ def test_a_call_transform_sees_both_call_paths_and_keeps_the_predictor():
     assert seen == ["sync", "async"] and id(predictor) == before
     assert len(sent.requests) == 2
     assert "SYNC" in sent.requests[0] and "ASYNC" in sent.requests[1]
+
+
+def test_dspys_submit_check_is_wrappable_and_its_parser_is_found():
+    """`wrap_submit_check` relies on dspy's private `RLM._process_final_output(result,
+    output_field_names)`; a rename makes it return False, which records no check rather than a
+    false clean one. `tests/test_submit_rejection.py` drives the control flow: dspy must call the
+    instance attribute for any rejection to be recorded."""
+    import dspy
+
+    rlm = dspy.RLM("q: str -> a: str")
+    assert _dspy_compat.wrap_submit_check(rlm, lambda result, names: None) is True
+    assert _dspy_compat.submit_value_parser() is not None
+    assert _dspy_compat.wrap_submit_check(object(), lambda result, names: None) is False

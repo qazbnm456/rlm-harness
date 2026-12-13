@@ -581,6 +581,33 @@ def record_correction(
     return None if target is None else target.record(EVENT_CORRECTION, payload)
 
 
+class SubmitRefusal(ValueError):
+    """Refuse a SUBMIT under your own reason code: raise it from a validator on the output model.
+
+    dspy returns a refused SUBMIT to the planner as that turn's output, and the kit records it as a
+    ``validator`` / ``validation_feedback`` correction on the planner call that made it. A plain
+    error is recorded as ``submit_type_error``; this one is recorded under ``reason``, with
+    ``detail`` (small JSON metadata, never the model's values) beside the output field's name.
+    The planner reads ``message`` as pydantic words it (``Value error, <message>``).
+
+    ``reason`` and ``detail`` are checked here, so a bad code fails the consumer's own tests rather
+    than reaching a trace.
+    """
+
+    def __init__(self, message: str, *, reason: str, detail: Mapping[str, Any] | None = None):
+        super().__init__(message)
+        self.reason = _code("reason", reason)
+        self.detail = _detail(detail)
+
+    def __reduce__(self) -> tuple:
+        # Exception pickles as `cls(*args)`, which would drop the keyword-only reason.
+        return (_rebuild_refusal, (str(self), self.reason, self.detail))
+
+
+def _rebuild_refusal(message: str, reason: str, detail: dict | None) -> SubmitRefusal:
+    return SubmitRefusal(message, reason=reason, detail=detail)
+
+
 def record_correction_check(
     *,
     actor: str,
