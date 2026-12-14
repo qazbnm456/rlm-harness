@@ -4,6 +4,19 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.4.0] - 2026-12-14
+
+A planner request no longer repeats the input variables once per earlier iteration, so a long run stops growing by them on every step, with or without a history policy.
+
+### Changed
+
+- **An earlier iteration is shown without its `variables_info`.** dspy 3.5 replays each earlier iteration with the `variables_info` it was shown, so every request carried each input's name, type, length and preview (up to 1,000 characters) once per finished iteration. `history_policy` could not remove them: a view replaces an iteration's reasoning, code and output, not the inputs it was shown. A downstream run measured 104k tokens at step 84 under `KeepLatest`, where rlm-harness 1.26 sent about 55k. Now only the current call carries `variables_info`, and each earlier iteration keeps its `iteration` label, which `read_iteration(n)` reads. This applies to every task, so a task with no policy and no `turn_note` no longer sends exactly what dspy builds.
+- A run's requests differ from 2.3.1's from the second action call on, so its `messages_sha256` values are not comparable with 2.3.1's. A dataset should not mix the two layouts in one training set.
+
+### Added
+
+- **`rlm_setup.history_inputs`**: the action inputs each earlier iteration carries in the planner's history, `["iteration"]`. `export_sft_turns(render="adapter")` reads it, and renders a trace without it, recorded before 2.4.0, the way it was sent, with `variables_info` on every earlier iteration, so such a trace still verifies. Additive within `rlm-harness/trace/v2`.
+
 ## [2.3.1] - 2026-12-13
 
 An output model's validators run once per SUBMIT again, so a validator that refuses a set number of times behaves the same under a recorder.

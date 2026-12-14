@@ -1398,23 +1398,62 @@ def repl_entry(turn: Mapping[str, Any], max_output_chars: int) -> Any:
                      output=turn.get("output") or "", max_output_chars=max_output_chars)
 
 
-def action_history(turns: list[Mapping[str, Any]], variables_info: list[str], max_iters: int,
-                   max_output_chars: list[int]) -> Any:
-    """The ``dspy.History`` dspy's RLM hands its action predictor after ``turns``.
+#: The action-signature inputs an earlier turn's event carries in the planner's history (2.4.0).
+#: dspy 3.5 gives every event the ``variables_info`` its step was shown as well, so the same
+#: variable previews are sent once per earlier turn and a request grows by them every step, under
+#: a history policy too. The kit sends them on the current step only. ``rlm_setup.history_inputs``
+#: records this tuple; a trace without it was sent :data:`LEGACY_HISTORY_INPUTS`.
+HISTORY_INPUTS: tuple[str, ...] = ("iteration",)
+LEGACY_HISTORY_INPUTS: tuple[str, ...] = ("variables_info", "iteration")
 
-    One ``build_repl_event`` per earlier turn, as ``RLM._repl_entry_event`` builds it, carrying the
-    ``variables_info`` and ``iteration`` label that turn was shown. The task's own inputs, which dspy
-    adds to the first event for callers and history processors, are left out: no adapter renders them.
+
+def _event_inputs(variables_info: list[str] | None, label: Any,
+                  kept: Sequence[str]) -> dict[str, Any]:
+    inputs: dict[str, Any] = {}
+    if "variables_info" in kept:
+        inputs["variables_info"] = list(variables_info or [])
+    inputs["iteration"] = label
+    return inputs
+
+
+def action_history(turns: list[Mapping[str, Any]], variables_info: list[str], max_iters: int,
+                   max_output_chars: list[int], *, kept: Sequence[str] = HISTORY_INPUTS) -> Any:
+    """The ``dspy.History`` the kit hands its action predictor after ``turns``.
+
+    One ``build_repl_event`` per earlier turn, laid out as ``RLM._repl_entry_event`` builds it, with
+    the ``iteration`` label that turn was shown and, only when ``kept`` names it (a trace recorded
+    before 2.4.0), its ``variables_info``. The task's own inputs, which dspy adds to the first event
+    for callers and history processors, are left out: no adapter renders them.
     """
     import dspy
     from dspy.primitives.repl_types import build_repl_event
 
     events = [
-        build_repl_event({"variables_info": list(variables_info), "iteration": f"{j + 1}/{max_iters}"},
+        build_repl_event(_event_inputs(variables_info, f"{j + 1}/{max_iters}", kept),
                          repl_entry(turn, chars))
         for j, (turn, chars) in enumerate(zip(turns, max_output_chars, strict=True))
     ]
     return dspy.History(messages=events)
+
+
+def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """An action call's ``kwargs`` with ``variables_info`` taken off every earlier turn's event.
+
+    The call keeps its own ``variables_info``; only the replayed turns lose theirs, as
+    :data:`HISTORY_INPUTS` says. A history holding anything but RLM events is returned unchanged.
+    """
+    import dspy
+    from dspy.primitives.repl_types import is_repl_event
+
+    history = kwargs.get(_HISTORY_KWARG["action"])
+    messages = getattr(history, "messages", None)
+    if not isinstance(messages, list) or not all(isinstance(m, dict) and is_repl_event(m)
+                                                 for m in messages):
+        return dict(kwargs)
+    if not any("variables_info" in m for m in messages):
+        return dict(kwargs)
+    events = [{k: v for k, v in m.items() if k != "variables_info"} for m in messages]
+    return {**kwargs, _HISTORY_KWARG["action"]: dspy.History(messages=events)}
 
 
 def extract_history(turns: list[Mapping[str, Any]], max_output_chars: list[int], default: int) -> Any:
@@ -1466,12 +1505,15 @@ def call_history_turns(role: str, kwargs: Mapping[str, Any]) -> list[dict[str, A
 
 
 def view_history(role: str, turns: list[Mapping[str, Any]], items: Sequence[Any], *,
-                 variables_info: list[str], default_chars: int) -> Any:
+                 variables_info: list[str], default_chars: int,
+                 kept: Sequence[str] = HISTORY_INPUTS) -> Any:
     """The history object a predictor call is handed under ``items``, for the live call and the render.
 
     One builder for both sides is what makes the render equal the request that was sent. ``turns``
     holds every finished iteration as :func:`call_history_turns` returns them; a synthetic event is
-    labelled with its own label and shown under the call's ``variables_info``.
+    labelled with its own label. An action event carries the action inputs ``kept`` names, as
+    :func:`action_history` does: under a trace recorded before 2.4.0, a kept turn its own
+    ``variables_info`` and a synthetic one the call's.
     """
     import dspy
     from dspy.primitives.repl_types import REPLEntry, REPLHistory, build_repl_event
@@ -1490,11 +1532,11 @@ def view_history(role: str, turns: list[Mapping[str, Any]], items: Sequence[Any]
             if isinstance(item, Keep | Replace):
                 turn = turns[item.iteration - 1]
                 events.append(build_repl_event(
-                    {"variables_info": list(turn["variables_info"] or []), "iteration": turn["label"]},
+                    _event_inputs(turn["variables_info"], turn["label"], kept),
                     entry(turn, item)))
             else:
                 events.append(build_repl_event(
-                    {"variables_info": list(variables_info), "iteration": item.label},
+                    _event_inputs(variables_info, item.label, kept),
                     REPLEntry(reasoning=item.reasoning, code=item.code, output=item.output,
                               max_output_chars=default_chars)))
         return dspy.History(messages=events)

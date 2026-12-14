@@ -455,6 +455,22 @@ def _request(role: str, p: dict, seg: dict, predictors: dict, setup: dict,
     return signature, fmt, identity, messages
 
 
+def _history_inputs(setup: dict) -> tuple[str, ...]:
+    """The action inputs each earlier turn carried in the planner's history when this was recorded.
+
+    ``rlm_setup.history_inputs`` names them from 2.4.0; a trace without it was recorded when every
+    earlier turn carried its ``variables_info`` too (``_dspy_compat.LEGACY_HISTORY_INPUTS``).
+    """
+    from . import _dspy_compat
+
+    kept = setup.get("history_inputs")
+    if kept is None:
+        return _dspy_compat.LEGACY_HISTORY_INPUTS
+    if not isinstance(kept, list) or not all(isinstance(k, str) for k in kept):
+        raise RenderError(f"rlm_setup.history_inputs is not a list of field names: {kept!r}")
+    return tuple(kept)
+
+
 def _max_iterations(setup: dict) -> int:
     max_iters = setup.get("max_iterations")
     if not isinstance(max_iters, int):
@@ -489,7 +505,8 @@ def _viewed_inputs(role: str, p: dict, seg: dict, setup: dict, variables: Any) -
                 "variables_info": list(variables or []), "label": f"{j}/{max_iters}"}
                for j, (t, c) in enumerate(zip(turns, chars, strict=True), 1)]
         history = _dspy_compat.view_history(role, raw, items, variables_info=list(variables or []),
-                                            default_chars=setup.get("max_output_chars"))
+                                            default_chars=setup.get("max_output_chars"),
+                                            kept=_history_inputs(setup))
         return {"variables_info": variables, "history": history, "iteration": p.get("iteration")}
     raw = [{"reasoning": t.get("reasoning") or "", "code": t.get("code") or "",
             "output": t.get("output") or "", "max_output_chars": c,
@@ -511,7 +528,8 @@ def _full_inputs(role: str, p: dict, seg: dict, setup: dict, variables: Any) -> 
         max_iters = setup.get("max_iterations")
         if not isinstance(max_iters, int):
             raise RenderError("rlm_setup records no max_iterations, which labels each earlier turn")
-        inputs["history"] = _dspy_compat.action_history(turns, variables, max_iters, chars)
+        inputs["history"] = _dspy_compat.action_history(turns, variables, max_iters, chars,
+                                                        kept=_history_inputs(setup))
         inputs["iteration"] = p.get("iteration")
     else:
         inputs["repl_history"] = _dspy_compat.extract_history(
