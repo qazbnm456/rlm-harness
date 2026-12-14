@@ -352,13 +352,14 @@ def export_sft_turns(
     extract record's ``turn`` is the number of REPL entries it saw.
 
     ``messages`` are OpenAI-style dicts. An action call is a multi-turn chat: the system message, then
-    three messages per earlier turn (the user message it was shown, its reply, and a user message with
-    its REPL output), then the current turn's user message. An extract call
+    three messages per earlier turn (a user message with its ``iteration`` label, its reply, and a user
+    message with its REPL output), then the current turn's user message. An extract call
     is a system and a user message. The hash covers these messages as the adapter's ``Prompt`` writes
     them, which on the Chat Completions route is the request body's ``messages``; a route that rewrites
     them (``use_developer_role``, the Responses API) changes the wire and not the hash. A trajectory
     recorded by rlm-harness 1.26 or earlier (on dspy 3.4) is not rendered: it is counted in a warning
-    that names 1.26.x as the version to export it with.
+    that names 1.26.x as the version to export it with. Nor is one whose ``rlm_setup.history_inputs``
+    names a planner history layout this version cannot rebuild, which a later rlm-harness recorded.
 
     ``verified`` compares the re-rendered ``messages`` with the sha256 of what was sent. ``False``
     means the record is not the request the model saw: a wrong ``custom_types`` or ``adapter``, a
@@ -404,15 +405,17 @@ def export_sft_turns(
 def _export_rendered_turns(
     runs: dict[str, list[dict]], *, custom_types: dict[str, Any] | None, adapter: Any, strict: bool,
 ) -> list[dict]:
-    from .prompt_record import RenderError, legacy_layout_calls, render_steps
+    from .prompt_record import RenderError, legacy_layout_calls, newer_layout_calls, render_steps
 
     records: list[dict] = []
     skipped = 0
     legacy = 0
+    newer = 0
     for run_id, events in runs.items():
         rendered, missing = render_steps(events, custom_types=custom_types, adapter=adapter)
         skipped += missing
         legacy += legacy_layout_calls(events)
+        newer += newer_layout_calls(events)
         found = _corrections_of(list(events))
         for rec in rendered:
             rec["provenance"] = provenance_of(found, attempt=rec.get("attempt"), role=rec["kind"],
@@ -432,6 +435,14 @@ def _export_rendered_turns(
             skipped,
         )
     _warn_legacy_layout("export_sft_turns(render='adapter')", legacy)
+    if newer:
+        logger.warning(
+            "export_sft_turns(render='adapter') skipped %d call(s) recorded by a later rlm-harness "
+            "in a planner history layout this version cannot re-render (rlm_setup.history_inputs). "
+            "Export them with the version that recorded them or a later one; render=None still "
+            "reads them.",
+            newer,
+        )
     return records
 
 

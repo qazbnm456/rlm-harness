@@ -15,7 +15,11 @@ A planner request no longer repeats the input variables once per earlier iterati
 
 ### Added
 
-- **`rlm_setup.history_inputs`**: the action inputs each earlier iteration carries in the planner's history, `["iteration"]`. `export_sft_turns(render="adapter")` reads it, and renders a trace without it, recorded before 2.4.0, the way it was sent, with `variables_info` on every earlier iteration, so such a trace still verifies. Additive within `rlm-harness/trace/v2`.
+- **`rlm_setup.history_inputs`**: the action inputs each earlier iteration carries in the planner's history, `["iteration"]`. `export_sft_turns(render="adapter")` reads it, and renders a trace without it, recorded before 2.4.0, the way it was sent, with `variables_info` on every earlier iteration, so such a trace still verifies. Additive within `rlm-harness/trace/v2`. From 2.4.0 on, a trace whose `history_inputs` names a layout the running version cannot rebuild is skipped and counted in a warning, as a 1.26 trace is, instead of being rendered wrong.
+
+### Upgrading
+
+- **Export a trace recorded by 2.4.0 with rlm-harness 2.4.0 or later.** An older kit does not read `history_inputs`, renders such a trace in the 2.3 layout without an error, and most of its calls come out `verified: false`. A consumer that keeps unverified rows would train on requests no planner was sent. Pin the export environment to at least the version that recorded the traces.
 
 ## [2.3.1] - 2026-12-13
 

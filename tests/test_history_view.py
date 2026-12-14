@@ -440,7 +440,8 @@ def test_a_trace_without_history_inputs_renders_the_variables_info_it_was_sent(t
     assert action[0]["verified"] is True
 
 
-@pytest.mark.parametrize("value", ["iteration", ["iteration", 1], {"iteration": True}])
+@pytest.mark.parametrize("value", ["iteration", ["iteration", 1], {"iteration": True},
+                                   ["iteration", "turn_summary"], ["variables_info"], []])
 def test_a_malformed_history_inputs_is_a_render_error(value):
     from rlm_harness.prompt_record import RenderError, _history_inputs
 
@@ -489,3 +490,22 @@ def test_the_program_compile_task_hands_gepa_sends_what_arun_sends_even_as_a_cop
     counts = _vars_per_call(sent.requests[:4])
     assert counts == [counts[0]] * 4
     assert type(roles["action"]).__name__ == "Predict"
+
+
+def test_a_trace_in_a_later_kits_history_layout_is_skipped_by_name_not_rendered_wrong(tmp_path, caplog):
+    """An older kit renders a 2.4.0 trace in its own layout without a word, and most calls come out
+    unverified. From 2.4.0 a layout this version cannot rebuild is skipped and counted instead, and
+    the other runs of the corpus still export."""
+    events, _ = _run(tmp_path, lambda: _Plain(interpreter=ScriptedInterpreter(["o"] * 3)), iterations=3)
+    later = json.loads(json.dumps(events))
+    for e in later:
+        e["run_id"] = "later"
+        if e["type"] == EVENT_RLM_SETUP:
+            e["payload"]["history_inputs"] = ["iteration", "turn_summary"]
+
+    runs = {**group_by_run(events), **group_by_run(later)}
+    with caplog.at_level("WARNING", logger="rlm_harness.dataset"):
+        records = export_sft_turns(runs, render="adapter")
+    assert {r["run_id"] for r in records} == {"r"}
+    assert all(r["verified"] is True for r in records)
+    assert "skipped 4 call(s) recorded by a later rlm-harness" in caplog.text

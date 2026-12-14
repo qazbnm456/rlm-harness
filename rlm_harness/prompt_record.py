@@ -366,6 +366,26 @@ def is_legacy_layout(setup: Mapping[str, Any]) -> bool:
                for f in action.get("fields") or [])
 
 
+def is_newer_layout(setup: Mapping[str, Any]) -> bool:
+    """Was this trajectory recorded by a later rlm-harness, in a planner history this one cannot rebuild?
+
+    ``rlm_setup.history_inputs`` (2.4.0) names the action inputs each earlier turn carried. A name
+    this version cannot put on an event, or a layout without the ``iteration`` label, is a later
+    kit's, and rendering it as this version's would only produce requests nobody sent.
+    """
+    from ._dspy_compat import LEGACY_HISTORY_INPUTS
+
+    kept = setup.get("history_inputs")
+    return isinstance(kept, list) and (bool(set(kept) - set(LEGACY_HISTORY_INPUTS))
+                                       or "iteration" not in kept)
+
+
+def newer_layout_calls(events: list[dict]) -> int:
+    """How many recorded planner calls in one run's events are in a later kit's layout (see above)."""
+    return sum(len(seg["steps"]) + (1 if seg["extract"] else 0)
+               for seg in _segments(events) if is_newer_layout(seg["setup"]))
+
+
 def legacy_layout_calls(events: list[dict]) -> int:
     """How many recorded planner calls in one run's events are in the older layout (see above)."""
     return sum(len(seg["steps"]) + (1 if seg["extract"] else 0)
@@ -397,8 +417,9 @@ def render_steps(
     Returns ``(records, skipped)``: one record per call that has its per-call fields, and the number
     of calls without them, which are ``main_step`` events with no ``rlm_setup`` before them (a trace
     written before 1.25.0) and turns the capture could not match to their call. Calls recorded in the
-    older layout (:func:`is_legacy_layout`) are neither rendered nor in ``skipped``; count them with
-    :func:`legacy_layout_calls`. A skipped call does not stop the rest of the run or the corpus from
+    older layout (:func:`is_legacy_layout`) or in a later kit's (:func:`is_newer_layout`) are neither
+    rendered nor in ``skipped``; count them with :func:`legacy_layout_calls` and
+    :func:`newer_layout_calls`. A skipped call does not stop the rest of the run or the corpus from
     exporting. See ``dataset.export_sft_turns``.
     """
     records: list[dict] = []
@@ -407,8 +428,8 @@ def render_steps(
     for seg in _segments(events):
         setup = seg["setup"]
         covered += len(seg["steps"])
-        if is_legacy_layout(setup):
-            continue
+        if is_legacy_layout(setup) or is_newer_layout(setup):
+            continue   # counted by the caller: `legacy_layout_calls`, `newer_layout_calls`
         predictors = setup.get("predictors") or {}
         for role, payload in (
             [(ROLE_ACTION, p) for p in seg["steps"]]
@@ -468,6 +489,13 @@ def _history_inputs(setup: dict) -> tuple[str, ...]:
         return _dspy_compat.LEGACY_HISTORY_INPUTS
     if not isinstance(kept, list) or not all(isinstance(k, str) for k in kept):
         raise RenderError(f"rlm_setup.history_inputs is not a list of field names: {kept!r}")
+    # A name this version cannot put on an event means a later kit recorded the trace in a layout
+    # this one would render wrong, and rendering it anyway is how 2.3.1 treats a 2.4.0 trace.
+    unknown = sorted(set(kept) - set(_dspy_compat.LEGACY_HISTORY_INPUTS))
+    if unknown or "iteration" not in kept:
+        raise RenderError(f"rlm_setup.history_inputs {kept!r} is a history layout this version of "
+                          "rlm-harness cannot rebuild; export the trace with the version that "
+                          "recorded it or a later one")
     return tuple(kept)
 
 
