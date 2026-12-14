@@ -2627,7 +2627,7 @@ class Investigate(RLMTask):
         return None
 ```
 
-`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends exactly what dspy builds.
+`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends what dspy builds, with one difference that every task shares: an earlier iteration is shown without the `variables_info` it was shown at the time. The variable previews are the same on every step, and the current call still carries them. dspy repeats them once per earlier iteration, so each request grew by every input's preview (up to 1,000 characters each) on every step, whatever the policy (rlm-harness 2.4.0).
 
 ### The built-in policies
 
@@ -2678,7 +2678,7 @@ A wrapper that rewrites the history inside `generate_action.acall` or `extract.a
 
 ## Re-rendering what the model was sent
 
-Each iteration sends one request from `generate_action`, and when the iteration budget runs out, one more from `extract`. The configured adapter (`RLM_ADAPTER`, `json` by default) formats each request from three inputs: the predictor's signature as the adapter received it, its demos, and that call's values. An action call is a multi-turn chat: dspy hands the planner a `dspy.History` with one event per earlier turn, which the adapter writes as three messages (the user message that turn was shown, its reply, and a user message with its REPL output) before the current turn's user message. An extract call is a system and a user message holding the `REPLHistory`. A dataset built from `main_step`'s `{reasoning, code, output}` alone has to invent a chat format of its own, and the model is never served that format. The trace keeps the three inputs, and `export_sft_turns(render="adapter")` returns the request itself.
+Each iteration sends one request from `generate_action`, and when the iteration budget runs out, one more from `extract`. The configured adapter (`RLM_ADAPTER`, `json` by default) formats each request from three inputs: the predictor's signature as the adapter received it, its demos, and that call's values. An action call is a multi-turn chat: dspy hands the planner a `dspy.History` with one event per earlier turn, which the adapter writes as three messages (a user message with that turn's `iteration` label, its reply, and a user message with its REPL output) before the current turn's user message. Only the current turn's user message carries `variables_info`. An extract call is a system and a user message holding the `REPLHistory`. A dataset built from `main_step`'s `{reasoning, code, output}` alone has to invent a chat format of its own, and the model is never served that format. The trace keeps the three inputs, and `export_sft_turns(render="adapter")` returns the request itself.
 
 ### What is recorded
 
@@ -2691,6 +2691,7 @@ Every field below is optional payload. A trace written before 1.25.0 has none of
 - `dspy`, the running version.
 - `max_iterations`, `max_llm_calls` and `max_output_chars`, read back from the built program rather than from `RLMConfig`.
 - `variables_info`, the strings exactly as the model saw them: name, type, total length and preview.
+- `history_inputs` (2.4.0), the action inputs each earlier turn carries in the planner's history: `["iteration"]`. A trace without it was recorded when each earlier turn also carried `variables_info`, and the render rebuilds it that way. Export a trace that has it with rlm-harness 2.4.0 or later: an older version ignores the key and renders the old layout, and most of its calls come out `verified: false`. From 2.4.0 on, a trace whose value this version cannot rebuild is skipped and counted in a warning, like a 1.26 trace.
 - `input_fields` and `output_fields`.
 - `inputs_sha256`, one sha256 per input over its full value as bound, before any preview. A `str` or a staged `LargeText` hashes its text as UTF-8 with `errors="surrogatepass"`. Any other value hashes `json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)` with json's default separators, after `model_dump(mode="json")` for a pydantic model. A value whose `str` changes between processes, such as a plain object or a `set`, will not dedupe.
 - `lm`: the `main` LM's `model`, `engine` (`lm15`, `litellm` or `custom`), `api_family` (`chat`, `responses`, ...) and `dialect` (the native provider id, such as `openai-chat` or `vllm`), its sampling `kwargs` and the names of its `unrecorded_keys`, plus the `sub` LM's when `sub_same_as_main` is false. An option dspy's native engine would leave out of the request moves from `kwargs` to `dropped_keys`, so `kwargs` holds only what the request carried. `kwargs` is an allowlist applied at every depth (temperature, top_p, max_tokens, n, seed, reasoning effort, thinking budgets, the same keys under `extra_body`, and named inner keys of `thinking`, `reasoning` and `chat_template_kwargs`), so `api_key`, a base URL or a header appears only by name. Like `budgets`, it is what the LM carries, and an LM that ignores a kwarg still reports it.

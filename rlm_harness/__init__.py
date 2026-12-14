@@ -305,7 +305,7 @@ __all__ = [
     "compute_memory_use_by_run",
 ]
 
-__version__ = "2.3.1"
+__version__ = "2.4.0"
 
 if TYPE_CHECKING:
     # The lazy names below, as type checkers and IDEs should see them. Never executed, so

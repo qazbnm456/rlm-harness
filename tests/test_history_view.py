@@ -256,14 +256,14 @@ def test_token_budget_measures_the_whole_request_it_sends(tmp_path):
             return items
 
     task = lambda: _Plain(interpreter=ScriptedInterpreter(["o" * 400] * 4),
-                  history_policy=_Watching(1700, keep=1, block=1))
+                  history_policy=_Watching(1600, keep=1, block=1))
     events, requests = _run(tmp_path, task, iterations=4)
 
     from rlm_harness.history_view import estimate_tokens
 
     # The estimate is of the request really sent, system message included.
     assert seen[:4] == [estimate_tokens(r) for r in requests[:4]]
-    assert all(n <= 1700 for n in seen[:4])
+    assert all(n <= 1600 for n in seen[:4])
     # Iteration 4 shown in full would not fit, so the oldest were compacted to make it fit.
     assert "iteration 1: output hidden (400 chars)" in json.dumps(requests[3])
     _assert_parity(events, requests)
@@ -388,3 +388,124 @@ def test_counterfactual_extracts_skip_a_run_under_a_history_policy(tmp_path):
     with TraceRecorder(path, run_id="r"):
         asyncio.run(task.arun(document="d"))
     assert export_counterfactual_extracts(group_by_run(load_events(path)), cut_back=(0, 1)) == []
+
+
+# ---- earlier turns carry no variables_info (2.4.0) ------------------------------------------
+
+_VARS = "[[ ## variables_info ## ]]"
+
+
+def _vars_per_call(requests):
+    return [json.dumps(r).count(_VARS) for r in requests]
+
+
+@pytest.mark.parametrize("policy", [None, KeepLatest(keep=1, block=1)], ids=["no_policy", "keep_latest"])
+def test_earlier_turns_carry_no_variables_info_so_a_request_stops_growing_by_them(tmp_path, policy):
+    """dspy 3.5 gives every earlier turn the variables_info its step was shown, so each step's
+    request grew by the variable previews again, under a history policy too. Every action call now
+    carries them as often as the first call does, on its own step only, and still renders exactly."""
+    task = lambda: _Plain(interpreter=ScriptedInterpreter(["o"] * 6), history_policy=policy)
+    events, requests = _run(tmp_path, task, iterations=6)
+
+    action = requests[:6]
+    counts = _vars_per_call(action)
+    assert counts[0] >= 1
+    assert counts == [counts[0]] * 6
+    # Each earlier turn is still replayed under its own iteration label.
+    assert "1/6" in json.dumps(action[5])
+    _assert_parity(events, requests)
+
+
+def test_rlm_setup_records_what_an_earlier_turn_carries(tmp_path):
+    events, _ = _run(tmp_path, lambda: _Plain(interpreter=ScriptedInterpreter(["o"] * 2)), iterations=2)
+    setup = next(e for e in events if e["type"] == EVENT_RLM_SETUP)["payload"]
+    assert setup["history_inputs"] == ["iteration"]
+
+
+@pytest.mark.parametrize("policy", [None, KeepLatest(keep=1, block=1)], ids=["no_policy", "keep_latest"])
+def test_a_trace_without_history_inputs_renders_the_variables_info_it_was_sent(tmp_path, policy):
+    """A trace recorded before 2.4.0 has no `history_inputs`: each of its earlier turns was sent
+    with its variables_info, so the render puts them back rather than rendering the new layout."""
+    task = lambda: _Plain(interpreter=ScriptedInterpreter(["o"] * 4), history_policy=policy)
+    events, requests = _run(tmp_path, task, iterations=4)
+    for e in events:
+        if e["type"] == EVENT_RLM_SETUP:
+            del e["payload"]["history_inputs"]
+
+    records = export_sft_turns(group_by_run(events), render="adapter")
+    action = [r for r in records if r["kind"] == "action"]
+    first = _vars_per_call(requests[:1])[0]
+    assert _vars_per_call([r["messages"] for r in action]) == [first + k for k in range(4)]
+    # The first call has no history, so it is the same request either way.
+    assert action[0]["verified"] is True
+
+
+@pytest.mark.parametrize("value", ["iteration", ["iteration", 1], {"iteration": True},
+                                   ["iteration", "turn_summary"], ["variables_info"], []])
+def test_a_malformed_history_inputs_is_a_render_error(value):
+    from rlm_harness.prompt_record import RenderError, _history_inputs
+
+    with pytest.raises(RenderError, match="history_inputs"):
+        _history_inputs({"history_inputs": value})
+    assert _history_inputs({}) == ("variables_info", "iteration")
+    assert _history_inputs({"history_inputs": ["iteration"]}) == ("iteration",)
+
+
+@pytest.mark.parametrize("name", ["trace-2.3.1-no-policy.jsonl", "trace-2.3.1-keep-latest.jsonl"])
+def test_a_trace_recorded_by_2_3_1_still_verifies(name):
+    """Recorded by rlm-harness 2.3.1 (five action calls and the extract, the second with
+    `KeepLatest(keep=1, block=1)`), when every earlier turn still carried its variables_info."""
+    import pathlib
+
+    events = load_events(str(pathlib.Path(__file__).parent / "data" / name))
+    setup = next(e for e in events if e["type"] == EVENT_RLM_SETUP)["payload"]
+    assert "history_inputs" not in setup
+    records = export_sft_turns(group_by_run(events), render="adapter")
+    assert [r["kind"] for r in records] == ["action"] * 5 + ["extract"]
+    assert all(r["verified"] is True for r in records)
+    assert _vars_per_call([r["messages"] for r in records[:5]]) == [2, 3, 4, 5, 6]
+
+
+def test_the_program_compile_task_hands_gepa_sends_what_arun_sends_even_as_a_copy():
+    """GEPA rolls out `program.deepcopy()`. The copy must still leave `variables_info` off earlier
+    turns, and must run as the copy: with its own `lm` here, which an instance-level `forward`
+    copied from the original would bypass by calling the original predictor."""
+    from rlm_harness import _dspy_compat
+
+    nothing = scripted_lm([], adapter=dspy.JSONAdapter())
+    rt.configure(RLMConfig(main_model="x", sub_model="x", interpreter="mock", observe=False,
+                           adapter="json", max_iterations=4), main_lm=nothing, sub_lm=nothing)
+    program = _Plain(interpreter=ScriptedInterpreter(["o"] * 4))._build_rlm()
+    assert _dspy_compat.replay_without_history_variables(program)
+    assert _dspy_compat.replay_without_history_variables(program), "a second call is a no-op"
+
+    copy = program.deepcopy()
+    roles = _dspy_compat.rlm_predictor_roles(copy)
+    roles["action"].lm = scripted_lm(_turns(4), adapter=dspy.JSONAdapter())
+    roles["extract"].lm = scripted_lm([{"answer": "42"}], adapter=dspy.JSONAdapter())
+    sent = _Sent()
+    with dspy.context(callbacks=[sent]):
+        asyncio.run(copy.acall(document="hello world"))
+
+    counts = _vars_per_call(sent.requests[:4])
+    assert counts == [counts[0]] * 4
+    assert type(roles["action"]).__name__ == "Predict"
+
+
+def test_a_trace_in_a_later_kits_history_layout_is_skipped_by_name_not_rendered_wrong(tmp_path, caplog):
+    """An older kit renders a 2.4.0 trace in its own layout without a word, and most calls come out
+    unverified. From 2.4.0 a layout this version cannot rebuild is skipped and counted instead, and
+    the other runs of the corpus still export."""
+    events, _ = _run(tmp_path, lambda: _Plain(interpreter=ScriptedInterpreter(["o"] * 3)), iterations=3)
+    later = json.loads(json.dumps(events))
+    for e in later:
+        e["run_id"] = "later"
+        if e["type"] == EVENT_RLM_SETUP:
+            e["payload"]["history_inputs"] = ["iteration", "turn_summary"]
+
+    runs = {**group_by_run(events), **group_by_run(later)}
+    with caplog.at_level("WARNING", logger="rlm_harness.dataset"):
+        records = export_sft_turns(runs, render="adapter")
+    assert {r["run_id"] for r in records} == {"r"}
+    assert all(r["verified"] is True for r in records)
+    assert "skipped 4 call(s) recorded by a later rlm-harness" in caplog.text

@@ -494,6 +494,9 @@ def _compose_capture(
         "max_output_chars": getattr(first_history, "max_output_chars",
                                     budgets.get("max_output_chars")),
         "variables_info": list(first_values.get("variables_info") or []),
+        # The action inputs each earlier turn carries in the planner's history (2.4.0). A trace
+        # without this key replayed `variables_info` on every earlier turn, as dspy does.
+        "history_inputs": list(_dspy_compat.HISTORY_INPUTS),
         "input_fields": list(rlm.signature.input_fields),
         "output_fields": list(rlm.signature.output_fields),
         "tools": [
@@ -803,6 +806,10 @@ class _ViewState:
                     self._fail("policy", role, None, "the call's history holds messages that are "
                                "not RLM iterations, which a history policy cannot shape")
                 return kwargs
+            if role == ROLE_ACTION:
+                # Every action call, with or without a policy: earlier turns lose the
+                # `variables_info` dspy gives each of them (`_dspy_compat.HISTORY_INPUTS`).
+                kwargs = _dspy_compat.without_history_variables(kwargs)
             turns = [Turn(i, t["reasoning"], t["code"], t["output"]) for i, t in enumerate(raw, 1)]
             iteration = _dspy_compat.call_iteration(kwargs) if role == ROLE_ACTION else None
             if role == ROLE_ACTION:
@@ -1805,16 +1812,15 @@ class RLMTask:
             self._teardown_interpreter()
             _usage_stack.close()
 
-    def _install_history_view(self, rlm: Any) -> _ViewState | None:
-        """Route both predictors' calls through this run's history view, when the task has one.
+    def _install_history_view(self, rlm: Any) -> _ViewState:
+        """Route both predictors' calls through this run's history view.
 
-        Nothing is installed without a policy or a ``turn_note`` override, so such a task sends
-        exactly what dspy builds.
+        Installed for every task: even without a policy or a ``turn_note`` override, the planner's
+        earlier turns are sent without their ``variables_info`` (``_dspy_compat.HISTORY_INPUTS``).
+        Such a task otherwise sends what dspy builds.
         """
         policy = self.resolved_history_policy
         notes = self._notes_declared()
-        if policy is None and not notes:
-            return None
         if notes and TURN_NOTE_FIELD in rlm.signature.input_fields:
             raise ValueError(
                 f"{type(self).__name__} declares an input field named {TURN_NOTE_FIELD!r}, which is "
