@@ -600,6 +600,11 @@ def compile_task(
     if _metric_cannot_score(metric, train[0]):
         metric(train[0], _ProbePrediction())   # raise it where the caller can read it
     program = task._build_rlm()
+    # The planner's earlier turns go out as `arun` sends them, without their `variables_info`,
+    # so GEPA's rollouts and the holdout score the request production sends.
+    from . import _dspy_compat
+
+    _dspy_compat.replay_without_history_variables(program)
     # Captured BEFORE the compile. dspy's GEPA hands back a deepcopy and leaves the
     # student's own text intact, so this is not the only moment it could be read; it is the moment
     # it is CERTAINLY the text GEPA was seeded from, before a save, a retry or a future dspy that

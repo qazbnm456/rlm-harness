@@ -1436,6 +1436,43 @@ def action_history(turns: list[Mapping[str, Any]], variables_info: list[str], ma
     return dspy.History(messages=events)
 
 
+_REPLAY_CLASSES: dict[type, type] = {}
+
+
+def replay_without_history_variables(rlm: Any) -> bool:
+    """Make ``rlm``'s planner send its earlier turns as :func:`without_history_variables` says.
+
+    For a program the kit runs outside ``arun``, which ``compile_task`` hands GEPA: its rollouts and
+    holdout scores must measure the request ``arun`` sends. The planner's CLASS is swapped for a
+    subclass rather than its ``forward`` replaced on the instance, because GEPA works on
+    ``program.deepcopy()``, and a copied instance method still calls the original predictor. The
+    instructions would survive that, since dspy passes the signature on each call, but the copy's
+    own ``lm`` and demos would not. ``False`` when the planner is not a ``dspy.Predict``.
+    """
+    import dspy
+
+    predictor = rlm_predictor_roles(rlm).get("action")
+    if not isinstance(predictor, dspy.Predict):
+        return False
+    base = type(predictor)
+    if base in _REPLAY_CLASSES.values():
+        return True
+    sub = _REPLAY_CLASSES.get(base)
+    if sub is None:
+        def forward(self: Any, **kwargs: Any) -> Any:
+            return base.forward(self, **without_history_variables(kwargs))
+
+        async def aforward(self: Any, **kwargs: Any) -> Any:
+            return await base.aforward(self, **without_history_variables(kwargs))
+
+        sub = type(base.__name__, (base,), {"forward": forward, "aforward": aforward,
+                                            "__module__": base.__module__,
+                                            "__qualname__": base.__qualname__})
+        _REPLAY_CLASSES[base] = sub
+    predictor.__class__ = sub
+    return True
+
+
 def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """An action call's ``kwargs`` with ``variables_info`` taken off every earlier turn's event.
 

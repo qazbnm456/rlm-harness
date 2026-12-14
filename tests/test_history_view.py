@@ -463,3 +463,29 @@ def test_a_trace_recorded_by_2_3_1_still_verifies(name):
     assert [r["kind"] for r in records] == ["action"] * 5 + ["extract"]
     assert all(r["verified"] is True for r in records)
     assert _vars_per_call([r["messages"] for r in records[:5]]) == [2, 3, 4, 5, 6]
+
+
+def test_the_program_compile_task_hands_gepa_sends_what_arun_sends_even_as_a_copy():
+    """GEPA rolls out `program.deepcopy()`. The copy must still leave `variables_info` off earlier
+    turns, and must run as the copy: with its own `lm` here, which an instance-level `forward`
+    copied from the original would bypass by calling the original predictor."""
+    from rlm_harness import _dspy_compat
+
+    nothing = scripted_lm([], adapter=dspy.JSONAdapter())
+    rt.configure(RLMConfig(main_model="x", sub_model="x", interpreter="mock", observe=False,
+                           adapter="json", max_iterations=4), main_lm=nothing, sub_lm=nothing)
+    program = _Plain(interpreter=ScriptedInterpreter(["o"] * 4))._build_rlm()
+    assert _dspy_compat.replay_without_history_variables(program)
+    assert _dspy_compat.replay_without_history_variables(program), "a second call is a no-op"
+
+    copy = program.deepcopy()
+    roles = _dspy_compat.rlm_predictor_roles(copy)
+    roles["action"].lm = scripted_lm(_turns(4), adapter=dspy.JSONAdapter())
+    roles["extract"].lm = scripted_lm([{"answer": "42"}], adapter=dspy.JSONAdapter())
+    sent = _Sent()
+    with dspy.context(callbacks=[sent]):
+        asyncio.run(copy.acall(document="hello world"))
+
+    counts = _vars_per_call(sent.requests[:4])
+    assert counts == [counts[0]] * 4
+    assert type(roles["action"]).__name__ == "Predict"
