@@ -851,15 +851,16 @@ class _ViewState:
     def transform(self, role: str, predictor: Any) -> Callable[[dict[str, Any]], dict[str, Any]]:
         def apply(kwargs: dict[str, Any]) -> dict[str, Any]:
             raw = _dspy_compat.call_history_turns(role, kwargs)
+            if role == ROLE_ACTION:
+                # Every action call, with or without a policy: earlier turns lose the
+                # `variables_info` dspy gives each of them (`_dspy_compat.HISTORY_INPUTS`), also
+                # when a caller's `history=` holds messages a policy could not shape.
+                kwargs = _dspy_compat.without_history_variables(kwargs)
             if raw is None:
                 if self.policy is not None:
                     self._fail("policy", role, None, "the call's history holds messages that are "
                                "not RLM iterations, which a history policy cannot shape")
                 return kwargs
-            if role == ROLE_ACTION:
-                # Every action call, with or without a policy: earlier turns lose the
-                # `variables_info` dspy gives each of them (`_dspy_compat.HISTORY_INPUTS`).
-                kwargs = _dspy_compat.without_history_variables(kwargs)
             turns = [Turn(i, t["reasoning"], t["code"], t["output"]) for i, t in enumerate(raw, 1)]
             iteration = _dspy_compat.call_iteration(kwargs) if role == ROLE_ACTION else None
             if role == ROLE_ACTION:

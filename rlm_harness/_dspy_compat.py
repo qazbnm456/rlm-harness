@@ -1413,9 +1413,11 @@ def _event_inputs(variables_info: list[str] | None, label: Any,
     when it differs from the ``current`` call's: an event from a caller's ``history=`` was shown
     another conversation's variables, which the current call does not repeat."""
     inputs: dict[str, Any] = {}
-    own = list(variables_info or [])
-    if "variables_info" in kept or (current is not None and own != list(current)):
-        inputs["variables_info"] = own
+    if "variables_info" in kept:
+        inputs["variables_info"] = list(variables_info or [])
+    elif (current is not None and variables_info is not None
+          and list(variables_info) != list(current)):
+        inputs["variables_info"] = list(variables_info)
     inputs["iteration"] = label
     return inputs
 
@@ -1482,21 +1484,21 @@ def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
 
     The call keeps its own ``variables_info``; only the replayed turns lose theirs, as
     :data:`HISTORY_INPUTS` says. An event whose ``variables_info`` differs from the call's came from
-    a caller's ``history=`` (another conversation) and keeps it. A history holding anything but RLM
-    events is returned unchanged.
+    a caller's ``history=`` (another conversation) and keeps it, and a message that is not an RLM
+    event is left as it is.
     """
     import dspy
     from dspy.primitives.repl_types import is_repl_event
 
     history = kwargs.get(_HISTORY_KWARG["action"])
     messages = getattr(history, "messages", None)
-    if not isinstance(messages, list) or not all(isinstance(m, dict) and is_repl_event(m)
-                                                 for m in messages):
+    if not isinstance(messages, list):
         return dict(kwargs)
     current = list(kwargs.get("variables_info") or [])
 
-    def own(m: dict) -> bool:
-        return "variables_info" in m and list(m["variables_info"] or []) == current
+    def own(m: Any) -> bool:
+        return (isinstance(m, dict) and is_repl_event(m) and "variables_info" in m
+                and list(m["variables_info"] or []) == current)
 
     if not any(own(m) for m in messages):
         return dict(kwargs)

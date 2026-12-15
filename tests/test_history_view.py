@@ -511,8 +511,9 @@ def test_a_trace_in_a_later_kits_history_layout_is_skipped_by_name_not_rendered_
     assert "skipped 4 call(s) recorded by a later rlm-harness" in caplog.text
 
 
+@pytest.mark.parametrize("mixed", [False, True], ids=["iterations_only", "with_other_messages"])
 @pytest.mark.parametrize("policy", [None, KeepLatest(keep=1, block=1)], ids=["no_policy", "keep_latest"])
-def test_a_callers_earlier_conversation_keeps_its_own_variables_info(tmp_path, policy):
+def test_a_callers_earlier_conversation_keeps_its_own_variables_info(tmp_path, policy, mixed):
     """A caller's `history=` holds another conversation's iterations, shown other variables. The
     current call does not repeat those, so they stay on their events; only this run's are dropped."""
     from dspy.primitives.repl_types import REPLEntry, build_repl_event
@@ -521,6 +522,10 @@ def test_a_callers_earlier_conversation_keeps_its_own_variables_info(tmp_path, p
         {"variables_info": ["OLD CONVERSATION'S VARIABLES"], "iteration": "1/4"},
         REPLEntry(reasoning="old", code="old()", output="PRIOR"))])
     fmt = dspy.JSONAdapter()
+    if mixed:
+        if policy is not None:
+            pytest.skip("a history policy refuses a history with non-iteration messages")
+        prior.messages.append({"note": "an application's own history message"})
     lm = scripted_lm([*_turns(4), {"answer": "42"}], adapter=fmt)
     rt.configure(RLMConfig(main_model="x", sub_model="x", interpreter="mock", observe=False,
                            adapter="json", max_iterations=4, max_retries=1), main_lm=lm, sub_lm=lm)

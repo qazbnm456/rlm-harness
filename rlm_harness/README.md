@@ -2655,7 +2655,7 @@ class Investigate(RLMTask):
         return None
 ```
 
-`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends what dspy builds, with one difference that every task shares: an earlier iteration of the run is shown without the `variables_info` it was shown at the time. An event from a caller's `history=` keeps its own, since that conversation's variables differ. The variable previews are the same on every step, and the current call still carries them. dspy repeats them once per earlier iteration, so each request grew by every input's preview (up to 1,000 characters each) on every step, whatever the policy (rlm-harness 2.4.0).
+`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends what dspy builds, with one difference that every task shares: an earlier iteration of the run is shown without the `variables_info` it was shown at the time. An event from a caller's `history=` keeps its own when it differs from the current call's. The variable previews are the same on every step, and the current call still carries them. dspy repeats them once per earlier iteration, so each request grew by every input's preview (up to 1,000 characters each) on every step, whatever the policy (rlm-harness 2.4.0).
 
 ### The built-in policies
 

@@ -15,7 +15,7 @@ A trace now shows each finished iteration while the run is still going, so a wat
 
 ### Fixed
 
-- **An earlier conversation passed as `history=` keeps its `variables_info` again.** 2.4.0 dropped `variables_info` from every earlier event, including the events of a caller's `history=`, which were shown another conversation's variables. The planner then saw that conversation's iterations without what they had worked on. Now only events whose `variables_info` equals the current call's lose it, which is every iteration of the run itself.
+- **An earlier conversation passed as `history=` keeps its `variables_info` again.** 2.4.0 dropped `variables_info` from every earlier event, including the events of a caller's `history=`, which were shown another conversation's variables. The planner then saw that conversation's iterations without what they had worked on. Now only events whose `variables_info` equals the current call's lose it, which is every iteration of the run itself, also when the `history=` holds messages that are not iterations.
 
 ### Upgrading
 
