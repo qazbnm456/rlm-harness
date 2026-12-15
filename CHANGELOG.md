@@ -4,6 +4,25 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.5.0] - 2026-12-15
+
+A trace now shows each finished iteration while the run is still going, so a watchdog or a progress display can follow a run without waiting for it to end.
+
+### Added
+
+- **A `turn_output` event for each finished iteration, written live.** `main_step` is written only after the run returns, so a reader tailing the trace saw nothing of a run in flight, and a watchdog looking for a dead sandbox's repeated errors never fired. `turn_output` is written when the next predictor call of the iteration's attempt starts, about a millisecond after its code returns, with `attempt`, `turn`, `call_key`, `output_sha256`, `output_chars`, `output_head` (the first 200 characters) and `code_sha256`. The hashes cover exactly the `output` and `code` the iteration's `main_step` carries, also for an iteration a history policy compacted. `EVENT_TURN_OUTPUT` names it. Additive within `rlm-harness/trace/v2`.
+- The guide has a section, "Live events and the record", with a table of the names around an iteration (`turn`, `iteration`, `call_key`, `step_id`, `main_step`).
+
+### Changed
+
+- **Breaking for a caller that passes `history=`: `RLMTask.arun` refuses it.** dspy 3.5 reads a `history` argument out of the inputs and puts its events before the run's own iterations. `arun` passed it through without meaning to: 2.0.0 refused `history_processor` and an input field named `history`, and missed this argument. The trace never recorded that history, so no request of such a run could be re-rendered (every action call came out `verified: false`), and 2.4.0 dropped `variables_info` from its events, so the planner saw an earlier conversation's iterations without the variables they had worked on. Pass an earlier conversation as an input field instead, which the trace records like any other input. `compile_task` refuses an example whose inputs include `history`, for the same reason.
+
+### Upgrading
+
+- **`turn_output` is a progress signal, not a record.** It has no full text, a retried attempt keeps its own, and an iteration that ends with a SUBMIT has none. For investigation, training data or re-rendering, keep reading `main_step`, `extract` and `final`. The exports already ignore it.
+- **Breaking: a call that passes `history=` to `arun` now raises `ValueError`.** Move the earlier conversation into an input field of the task's signature, such as `conversation: str`; the error message says the same. This breaks a call that used to run, in a MINOR release. It ships here rather than in 3.0.0 because the kit never meant to accept the argument, no run that used it produced a trace that could be re-rendered, and none of the downstream projects that tested this release passes it.
+- A trace recorded by 2.5.0 has more events than the same run under 2.4.0, so `step_id` values after the first `turn_output` are higher. Order and join on `turn` and `call_key`, which do not change.
+
 ## [2.4.0] - 2026-12-14
 
 A planner request no longer repeats the input variables once per earlier iteration, so a long run stops growing by them on every step, with or without a history policy.

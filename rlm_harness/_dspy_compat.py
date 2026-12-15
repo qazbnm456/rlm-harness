@@ -1477,19 +1477,23 @@ def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """An action call's ``kwargs`` with ``variables_info`` taken off every earlier turn's event.
 
     The call keeps its own ``variables_info``; only the replayed turns lose theirs, as
-    :data:`HISTORY_INPUTS` says. A history holding anything but RLM events is returned unchanged.
+    :data:`HISTORY_INPUTS` says. A message that is not an RLM event is left as it is. Every event is
+    the run's own, because ``arun`` refuses a caller's ``history=`` (``RLM_CALL_TIME_ARGS_REFUSED``).
     """
     import dspy
     from dspy.primitives.repl_types import is_repl_event
 
     history = kwargs.get(_HISTORY_KWARG["action"])
     messages = getattr(history, "messages", None)
-    if not isinstance(messages, list) or not all(isinstance(m, dict) and is_repl_event(m)
-                                                 for m in messages):
+    if not isinstance(messages, list):
         return dict(kwargs)
-    if not any("variables_info" in m for m in messages):
+    def own(m: Any) -> bool:
+        return isinstance(m, dict) and is_repl_event(m) and "variables_info" in m
+
+    if not any(own(m) for m in messages):
         return dict(kwargs)
-    events = [{k: v for k, v in m.items() if k != "variables_info"} for m in messages]
+    events = [{k: v for k, v in m.items() if k != "variables_info"} if own(m) else m
+              for m in messages]
     return {**kwargs, _HISTORY_KWARG["action"]: dspy.History(messages=events)}
 
 
@@ -1505,6 +1509,28 @@ def extract_history(turns: list[Mapping[str, Any]], max_output_chars: list[int],
 
 #: The keyword each RLM predictor is handed its earlier iterations under, by role.
 _HISTORY_KWARG = {"action": "history", "extract": "repl_history"}
+
+
+def history_entries(role: str, kwargs: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """``(code, output)`` of every finished iteration a predictor call's history holds, oldest first.
+
+    Unlike :func:`call_history_turns`, a message that is not an executed iteration (dspy's
+    extract-fallback event) is skipped rather than voiding the whole list, because a progress report
+    should still see the iterations around it.
+    """
+    from dspy.primitives.repl_types import REPLEntry, is_repl_event, split_repl_event
+
+    history = kwargs.get(_HISTORY_KWARG[role])
+    if role == "action":
+        out = []
+        for m in getattr(history, "messages", None) or []:
+            if isinstance(m, dict) and is_repl_event(m):
+                entry = split_repl_event(m)[1]
+                if isinstance(entry, REPLEntry):
+                    out.append((entry.code or "", entry.output or ""))
+        return out
+    return [(e.code or "", e.output or "") for e in getattr(history, "entries", None) or []
+            if isinstance(e, REPLEntry)]
 
 
 def call_history_turns(role: str, kwargs: Mapping[str, Any]) -> list[dict[str, Any]] | None:
@@ -1670,6 +1696,24 @@ RLM_RUNTIME_OPTIONS_REFUSED: dict[str, str] = {
                            "the turn watchdog and the JSON-literal aliases; choose the interpreter "
                            "with RLMConfig.interpreter or RLMTask(interpreter=...)",
 }
+
+#: Arguments ``dspy.RLM`` takes per call as if they were inputs, that the kit refuses, each with
+#: why. ``tests/test_dspy_compat.py`` keeps this equal to :func:`call_time_arg_names`.
+RLM_CALL_TIME_ARGS_REFUSED: dict[str, str] = {
+    "history": "an earlier conversation's events go before the run's own iterations, and the trace "
+               "does not record them, so the requests would not verify (every call of such a run "
+               "rendered verified: false); pass an earlier conversation as an input field instead",
+}
+
+
+def call_time_arg_names() -> frozenset[str]:
+    """The arguments ``RLM.forward``/``aforward`` read out of the inputs: ``history`` on 3.5."""
+    try:
+        import dspy
+
+        return frozenset(str(n) for n in getattr(dspy.RLM, "_CALL_TIME_ARGS", ()) or ())
+    except Exception:  # pragma: no cover - defensive: never let this raise
+        return frozenset()
 
 
 def sub_lm_prompt_text(prompt: Any) -> str | None:

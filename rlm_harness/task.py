@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, NoReturn
 
 import dspy
@@ -52,7 +53,9 @@ from .sandbox import SandboxCancelled, build_interpreter, caller_owned
 from .sub_lm import _ensure_sub_call_recording, bind_recorder_to_sub_lm
 from .trace import (
     EVENT_COMPILED_INSTRUCTIONS,
+    EVENT_TURN_OUTPUT,
     EVENT_VIEW_ERROR,
+    TURN_OUTPUT_HEAD_CHARS,
     SubmitRefusal,
     _CallPosition,
     _ensure_tool_timing,
@@ -64,6 +67,11 @@ from .trace import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _sha256_text(text: str) -> str:
+    """Hex sha256 of ``text`` as UTF-8, a lone surrogate kept as ``inputs_sha256`` keeps one."""
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 # The kit's own reason codes for a SUBMIT dspy rejected, one per check it makes.
 SUBMIT_NOT_DICT = "submit_not_dict"
@@ -303,11 +311,14 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
     """
 
     def __init__(self, roles: dict[str, Any], tracker: Any, view_state: Any = None,
-                 position: _CallPosition | None = None) -> None:
+                 position: _CallPosition | None = None, recorder: Any = None) -> None:
         self._roles = [(role, predictor) for role, predictor in roles.items()]
         self._tracker = tracker
         self._view_state = view_state
         self._position = position
+        self._recorder = recorder
+        #: Finished iterations of this attempt already written as `turn_output`.
+        self._reported = 0
         #: Calls started per role in this attempt. A call's `call_key` is its role and that count,
         #: taken when it STARTS, so a call that later fails still holds its key and never hands it on.
         self._started: dict[str, int] = {}
@@ -321,6 +332,12 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
         role = self._role_of(instance)
         if role is None:
             return
+        if self._recorder is not None:
+            try:
+                self._report_turns(role, inputs)
+            except Exception:
+                logger.warning("could not record turn_output; the trace has no live iteration "
+                               "events for this call", exc_info=True)
         baseline = (
             _dspy_compat.usage_baseline(self._tracker) if self._tracker is not None else None
         )
@@ -339,6 +356,30 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
             self._position.call_key = call_key
         self._open = {"role": role, "call_id": call_id, "baseline": baseline,
                       "wrapped": wrapped, "token": token, "call_key": call_key}
+
+    def _report_turns(self, role: str, inputs: Mapping[str, Any]) -> None:
+        """Write a `turn_output` for each iteration this call's history holds that is not written yet.
+
+        Read from dspy's own history as this predictor call receives it, before the kit's history
+        transform shapes what is sent, so a compacted iteration is reported in full. The output is
+        the string the iteration's `main_step` will carry, so their hashes agree.
+        """
+        kwargs = inputs.get("kwargs") if isinstance(inputs.get("kwargs"), Mapping) else inputs
+        # Every iteration is this run's: `arun` refuses a caller's `history=`.
+        entries = _dspy_compat.history_entries(role, kwargs)
+        attempt = self._position.attempt if self._position is not None else None
+        for turn in range(self._reported, len(entries)):
+            code, output = entries[turn]
+            self._recorder.record(EVENT_TURN_OUTPUT, {
+                "attempt": attempt,
+                "turn": turn,
+                "call_key": f"{ROLE_ACTION}:{turn}",
+                "output_sha256": _sha256_text(output),
+                "output_chars": len(output),
+                "output_head": output[:TURN_OUTPUT_HEAD_CHARS],
+                "code_sha256": _sha256_text(code),
+            })
+        self._reported = max(self._reported, len(entries))
 
     def on_adapter_format_start(self, call_id, instance, inputs):
         if self._open is None:
@@ -801,15 +842,15 @@ class _ViewState:
     def transform(self, role: str, predictor: Any) -> Callable[[dict[str, Any]], dict[str, Any]]:
         def apply(kwargs: dict[str, Any]) -> dict[str, Any]:
             raw = _dspy_compat.call_history_turns(role, kwargs)
+            if role == ROLE_ACTION:
+                # Every action call, with or without a policy: earlier turns lose the
+                # `variables_info` dspy gives each of them (`_dspy_compat.HISTORY_INPUTS`).
+                kwargs = _dspy_compat.without_history_variables(kwargs)
             if raw is None:
                 if self.policy is not None:
                     self._fail("policy", role, None, "the call's history holds messages that are "
                                "not RLM iterations, which a history policy cannot shape")
                 return kwargs
-            if role == ROLE_ACTION:
-                # Every action call, with or without a policy: earlier turns lose the
-                # `variables_info` dspy gives each of them (`_dspy_compat.HISTORY_INPUTS`).
-                kwargs = _dspy_compat.without_history_variables(kwargs)
             turns = [Turn(i, t["reasoning"], t["code"], t["output"]) for i, t in enumerate(raw, 1)]
             iteration = _dspy_compat.call_iteration(kwargs) if role == ROLE_ACTION else None
             if role == ROLE_ACTION:
@@ -1592,10 +1633,12 @@ class RLMTask:
         # dspy a `LargeText` it would try to serialise.
         from .large_text import stage_inputs
 
-        refused = {k: why for k, why in _dspy_compat.RLM_RUNTIME_OPTIONS_REFUSED.items() if k in inputs}
+        refused = {k: why for k, why in {**_dspy_compat.RLM_RUNTIME_OPTIONS_REFUSED,
+                                         **_dspy_compat.RLM_CALL_TIME_ARGS_REFUSED}.items()
+                   if k in inputs}
         if refused:
             raise ValueError(
-                "RLMTask does not pass these dspy.RLM options: "
+                "RLMTask does not pass these dspy.RLM arguments: "
                 + "; ".join(f"{k!r}: {why}" for k, why in refused.items())
             )
         # Hashed before staging, because staging replaces a `LargeText` with its sandbox path and
@@ -1682,7 +1725,7 @@ class RLMTask:
             # ends, so a correction made after the run returns is never pinned to its last call.
             position = _CallPosition(index)
             position_token = _position.set(position)
-            capture = (_StepCapture(roles, tracker, view_state, position)
+            capture = (_StepCapture(roles, tracker, view_state, position, recorder)
                        if recorder is not None and roles else None)
             if capture is not None:
                 attempt_calls[index] = capture.calls

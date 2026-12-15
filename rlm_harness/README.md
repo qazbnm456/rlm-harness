@@ -2552,7 +2552,7 @@ and reordered its turns; a second one got the fourth wrong and was out by four o
 
 **ORDER is not the hard part, and `step_id` is a perfectly good key for it.** `record()` assigns
 `step_id` and stamps `ts` inside ONE critical section and writes the line in the same one, so for
-the live events (`tool_call`, `sub_call`) `ts` is SAMPLED in `step_id` order, which is also file
+the live events (`tool_call`, `sub_call`, `turn_output`) `ts` is SAMPLED in `step_id` order, which is also file
 order. The two therefore agree on real hardware and are not guaranteed to: `ts` comes from
 `time.time`, and a wall clock that steps backwards breaks the agreement while `step_id` cannot.
 So `step_id` is the sturdier key for pure ordering. `main_step` is the exception
@@ -2606,6 +2606,34 @@ deliberately unchanged.
   NEGATIVE gap as unknown rather than as data (traces written before 1.6.1 can contain them; see
   that entry in `CHANGELOG.md`).
 
+## Live events and the record (2.5.0)
+
+A trace holds two kinds of event, and they answer different questions:
+
+- **Live events** are written while the run is in flight: `tool_call`, `sub_call` and `turn_output`. Use them for what has to keep up with the run, such as a watchdog or a progress display.
+- **The record** is written when an attempt returns: `rlm_setup`, `main_step`, `extract`, `final`. Use it for anything that has to be exact: investigating a run, building a training set, re-rendering a request. The exports read only the record.
+
+`turn_output` reports one finished iteration as soon as the next predictor call of its attempt starts, which is about a millisecond after the iteration's code returns. Its payload is `attempt`, `turn`, `call_key`, `output_sha256` and `output_chars`, `output_head` (the first 200 characters of the output) and `code_sha256`. The hashes are hex sha256 of the UTF-8 text, taken over exactly the `output` and `code` the iteration's `main_step` carries, so a live event and the later `main_step` can be matched on them. `turn_output` is read from dspy's own history before a history policy shapes the request, so an iteration the view compacted is still reported in full.
+
+`turn_output` is not a record, and three things make it unfit for one:
+
+- It holds no full text: the output's first 200 characters and two hashes.
+- An attempt that fails and is retried keeps its `turn_output` events, under its own `attempt`, while `main_step` is written only for the attempt that reached the trace.
+- An iteration with no later predictor call in its attempt has no `turn_output`. An iteration that ends with a SUBMIT is the usual case: its `main_step` is its only event. When the iteration budget runs out, the extract call reports the last one.
+
+The names around an iteration are easy to mix up, because a trace grew them over several releases:
+
+| Name | Where | What it counts |
+|---|---|---|
+| iteration | dspy's loop, `max_iterations` | One round of the planner: plan, write code, run it. The unit everything below refers to. |
+| `turn` | `main_step` and `turn_output` payloads, and the export records | An iteration's index within its attempt, from 0. |
+| `iteration` | `main_step` payload, the request | The `"k/N"` label the planner was shown, from 1, so turn 0 is `"1/N"`. |
+| `call_key` | `main_step`, `extract`, `turn_output`, `correction` | The predictor call: `action:k` made turn k, `extract:0` is the extract call. |
+| `step_id` | every event | The event's position in the file. It counts events, not iterations, so a release that adds an event shifts it. |
+| `main_step` | event type | The record of one iteration, despite the name. |
+
+Order and join iterations on `turn` and `call_key`, never on `step_id`. A `step_id` is only meaningful relative to another in the same file.
+
 ## Changing what the planner sees (`history_view.py`)
 
 dspy shows every planner call each earlier iteration in full, so a long run can outgrow the model's context window partway through. A task changes what each call is shown with two declarations on `RLMTask`, and the kit records what they sent so `export_sft_turns(render="adapter")` still rebuilds each request byte for byte:
@@ -2627,7 +2655,7 @@ class Investigate(RLMTask):
         return None
 ```
 
-`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends what dspy builds, with one difference that every task shares: an earlier iteration is shown without the `variables_info` it was shown at the time. The variable previews are the same on every step, and the current call still carries them. dspy repeats them once per earlier iteration, so each request grew by every input's preview (up to 1,000 characters each) on every step, whatever the policy (rlm-harness 2.4.0).
+`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends what dspy builds, with one difference that every task shares: an earlier iteration of the run is shown without the `variables_info` it was shown at the time. The variable previews are the same on every step, and the current call still carries them. dspy repeats them once per earlier iteration, so each request grew by every input's preview (up to 1,000 characters each) on every step, whatever the policy (rlm-harness 2.4.0).
 
 ### The built-in policies
 
@@ -2677,6 +2705,10 @@ A wrapper that rewrites the history inside `generate_action.acall` or `extract.a
 2. Move any per-call message the wrapper injected into `turn_note`. It is recorded and shown only on that call.
 3. Remove any recall tool of your own. `read_iteration` replaces it, and its numbering matches the compacted notes.
 4. Read the new fields above (`history_view`, `view`, `turns_finished`, `turn_note`, `view_error`). A trace written with a view needs rlm-harness 2.1.0 or later to render; an earlier version reads it but reports those calls as `verified: False`.
+
+### Passing an earlier conversation
+
+Put it in an input field of the task's signature, such as `conversation: str`. The trace records it with the other inputs, and the planner reads it like any input, as a variable it can inspect. `arun` refuses dspy's `history=` argument (2.5.0): dspy puts those events before the run's own iterations, the trace does not record them, and none of such a run's requests could be re-rendered.
 
 ## Re-rendering what the model was sent
 

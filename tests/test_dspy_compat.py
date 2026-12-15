@@ -1431,6 +1431,13 @@ def test_every_runtime_option_dspy_takes_is_refused_by_the_kit():
     assert set(_dspy_compat.RLM_RUNTIME_OPTIONS_REFUSED) == _dspy_compat.runtime_option_names()
 
 
+def test_every_call_time_argument_dspy_reads_is_refused_by_the_kit():
+    """dspy also reads some arguments out of the inputs themselves (`history` on 3.5). The kit
+    passed `history=` through until 2.5.0: an earlier conversation's events went into every request
+    and not into the trace, so no such run's requests verified. Each needs a reason here."""
+    assert set(_dspy_compat.RLM_CALL_TIME_ARGS_REFUSED) == _dspy_compat.call_time_arg_names()
+
+
 def test_a_call_transform_sees_both_call_paths_and_keeps_the_predictor():
     """`install_call_transform` is what a history view rides on. dspy's `Module.__call__` and `acall`
     reach the instance's `forward` and `aforward` AFTER the callbacks fire, so the transform must see

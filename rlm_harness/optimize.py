@@ -590,6 +590,18 @@ def compile_task(
 
     train = list(trainset)
     held = list(holdout) if holdout else []
+    # GEPA calls the program with each example's inputs, the way `arun` would be called, so an
+    # argument `arun` refuses is refused here too, before anything is spent.
+    from . import _dspy_compat
+
+    for ex in (*train, *held):
+        names = ex.inputs().keys() if hasattr(ex, "inputs") else ()
+        refused = {k: why for k, why in _dspy_compat.RLM_CALL_TIME_ARGS_REFUSED.items() if k in names}
+        if refused:
+            raise ValueError(
+                "compile_task does not pass these dspy.RLM arguments from an example's inputs: "
+                + "; ".join(f"{k!r}: {why}" for k, why in refused.items())
+            )
 
     # The metric, before anything is spent. `dspy.GEPA.__init__` validates its ARITY for free and
     # this validates that it can score THIS trainset: a metric looking for a field the examples do
@@ -602,8 +614,6 @@ def compile_task(
     program = task._build_rlm()
     # The planner's earlier turns go out as `arun` sends them, without their `variables_info`,
     # so GEPA's rollouts and the holdout score the request production sends.
-    from . import _dspy_compat
-
     _dspy_compat.replay_without_history_variables(program)
     # Captured BEFORE the compile. dspy's GEPA hands back a deepcopy and leaves the
     # student's own text intact, so this is not the only moment it could be read; it is the moment

@@ -509,3 +509,35 @@ def test_a_trace_in_a_later_kits_history_layout_is_skipped_by_name_not_rendered_
     assert {r["run_id"] for r in records} == {"r"}
     assert all(r["verified"] is True for r in records)
     assert "skipped 4 call(s) recorded by a later rlm-harness" in caplog.text
+
+
+def test_arun_refuses_a_callers_history(tmp_path):
+    """dspy puts a caller's `history=` before the run's own iterations, and the trace does not
+    record it, so none of such a run's requests could be re-rendered. `arun` refuses it, as it
+    refuses `history_processor`, and says to pass an earlier conversation as an input field."""
+    from dspy.primitives.repl_types import REPLEntry, build_repl_event
+
+    lm = scripted_lm(_turns(1), adapter=dspy.JSONAdapter())
+    rt.configure(RLMConfig(main_model="x", sub_model="x", interpreter="mock", observe=False,
+                           adapter="json", max_iterations=1, max_retries=1), main_lm=lm, sub_lm=lm)
+    prior = dspy.History(messages=[build_repl_event(
+        {"variables_info": [], "iteration": "1/1"}, REPLEntry(reasoning="r", code="c", output="o"))])
+    path = tmp_path / "t.jsonl"
+    with TraceRecorder(str(path), run_id="r"), pytest.raises(ValueError, match="'history'.*input field"):
+        asyncio.run(_Plain(interpreter=ScriptedInterpreter(["o"])).arun(
+            document="hello world", history=prior))
+    # Refused before anything runs: no planner call, nothing recorded for the run.
+    events = load_events(str(path)) if path.exists() else []
+    assert not [e for e in events if e["type"] in (EVENT_MAIN_STEP, EVENT_RLM_SETUP)]
+
+
+def test_compile_task_refuses_a_history_in_an_examples_inputs():
+    """GEPA calls the program with each example's inputs, which dspy reads `history` out of, so
+    `compile_task` refuses it as `arun` does, before any rollout."""
+    from rlm_harness import optimize
+
+    rt.configure(RLMConfig(main_model="x", sub_model="x", interpreter="mock", observe=False))
+    example = dspy.Example(document="d", history="h", answer="a").with_inputs("document", "history")
+    with pytest.raises(ValueError, match="'history'.*input field"):
+        optimize.compile_task(_Plain(interpreter=ScriptedInterpreter([])), [example],
+                              lambda *a, **k: 1.0, reflection_lm=object())
