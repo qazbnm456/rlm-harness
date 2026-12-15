@@ -319,6 +319,9 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
         self._recorder = recorder
         #: Finished iterations of this attempt already written as `turn_output`.
         self._reported = 0
+        #: How many iterations the first planner call's history already held: a caller's `history=`
+        #: from an earlier conversation, which dspy puts before this run's iterations.
+        self._prior: int | None = None
         #: Calls started per role in this attempt. A call's `call_key` is its role and that count,
         #: taken when it STARTS, so a call that later fails still holds its key and never hands it on.
         self._started: dict[str, int] = {}
@@ -365,12 +368,17 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
         the string the iteration's `main_step` will carry, so their hashes agree.
         """
         kwargs = inputs.get("kwargs") if isinstance(inputs.get("kwargs"), Mapping) else inputs
-        turns = _dspy_compat.call_history_turns(role, kwargs)
-        if not turns:
-            return
+        entries = _dspy_compat.history_entries(role, kwargs)
+        if role == ROLE_ACTION:
+            # The first planner call of an attempt has no iteration of its own yet, so whatever its
+            # history holds came from the caller and is not this run's.
+            if self._prior is None:
+                self._prior = len(entries)
+            entries = entries[self._prior:]
+        # The extract call's history holds this run's iterations only.
         attempt = self._position.attempt if self._position is not None else None
-        for turn in range(self._reported, len(turns)):
-            code, output = turns[turn]["code"] or "", turns[turn]["output"] or ""
+        for turn in range(self._reported, len(entries)):
+            code, output = entries[turn]
             self._recorder.record(EVENT_TURN_OUTPUT, {
                 "attempt": attempt,
                 "turn": turn,
@@ -380,7 +388,7 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
                 "output_head": output[:TURN_OUTPUT_HEAD_CHARS],
                 "code_sha256": _sha256_text(code),
             })
-        self._reported = max(self._reported, len(turns))
+        self._reported = max(self._reported, len(entries))
 
     def on_adapter_format_start(self, call_id, instance, inputs):
         if self._open is None:

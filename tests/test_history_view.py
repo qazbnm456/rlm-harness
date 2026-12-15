@@ -509,3 +509,26 @@ def test_a_trace_in_a_later_kits_history_layout_is_skipped_by_name_not_rendered_
     assert {r["run_id"] for r in records} == {"r"}
     assert all(r["verified"] is True for r in records)
     assert "skipped 4 call(s) recorded by a later rlm-harness" in caplog.text
+
+
+@pytest.mark.parametrize("policy", [None, KeepLatest(keep=1, block=1)], ids=["no_policy", "keep_latest"])
+def test_a_callers_earlier_conversation_keeps_its_own_variables_info(tmp_path, policy):
+    """A caller's `history=` holds another conversation's iterations, shown other variables. The
+    current call does not repeat those, so they stay on their events; only this run's are dropped."""
+    from dspy.primitives.repl_types import REPLEntry, build_repl_event
+
+    prior = dspy.History(messages=[build_repl_event(
+        {"variables_info": ["OLD CONVERSATION'S VARIABLES"], "iteration": "1/4"},
+        REPLEntry(reasoning="old", code="old()", output="PRIOR"))])
+    fmt = dspy.JSONAdapter()
+    lm = scripted_lm([*_turns(4), {"answer": "42"}], adapter=fmt)
+    rt.configure(RLMConfig(main_model="x", sub_model="x", interpreter="mock", observe=False,
+                           adapter="json", max_iterations=4, max_retries=1), main_lm=lm, sub_lm=lm)
+    task = _Plain(interpreter=ScriptedInterpreter(["o"] * 4), history_policy=policy)
+    sent = _Sent()
+    with dspy.context(callbacks=[sent]):
+        asyncio.run(task.arun(document="hello world", history=prior))
+    action = sent.requests[:4]
+    assert all("OLD CONVERSATION'S VARIABLES" in json.dumps(r) for r in action)
+    counts = _vars_per_call(action)
+    assert counts == [counts[0]] * 4, "this run's own iterations still carry none"

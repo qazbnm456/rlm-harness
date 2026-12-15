@@ -1408,10 +1408,14 @@ LEGACY_HISTORY_INPUTS: tuple[str, ...] = ("variables_info", "iteration")
 
 
 def _event_inputs(variables_info: list[str] | None, label: Any,
-                  kept: Sequence[str]) -> dict[str, Any]:
+                  kept: Sequence[str], current: list[str] | None = None) -> dict[str, Any]:
+    """An earlier event's action inputs. ``variables_info`` goes on it when ``kept`` names it, or
+    when it differs from the ``current`` call's: an event from a caller's ``history=`` was shown
+    another conversation's variables, which the current call does not repeat."""
     inputs: dict[str, Any] = {}
-    if "variables_info" in kept:
-        inputs["variables_info"] = list(variables_info or [])
+    own = list(variables_info or [])
+    if "variables_info" in kept or (current is not None and own != list(current)):
+        inputs["variables_info"] = own
     inputs["iteration"] = label
     return inputs
 
@@ -1474,10 +1478,12 @@ def replay_without_history_variables(rlm: Any) -> bool:
 
 
 def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """An action call's ``kwargs`` with ``variables_info`` taken off every earlier turn's event.
+    """An action call's ``kwargs`` with ``variables_info`` taken off this run's earlier events.
 
     The call keeps its own ``variables_info``; only the replayed turns lose theirs, as
-    :data:`HISTORY_INPUTS` says. A history holding anything but RLM events is returned unchanged.
+    :data:`HISTORY_INPUTS` says. An event whose ``variables_info`` differs from the call's came from
+    a caller's ``history=`` (another conversation) and keeps it. A history holding anything but RLM
+    events is returned unchanged.
     """
     import dspy
     from dspy.primitives.repl_types import is_repl_event
@@ -1487,9 +1493,15 @@ def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(messages, list) or not all(isinstance(m, dict) and is_repl_event(m)
                                                  for m in messages):
         return dict(kwargs)
-    if not any("variables_info" in m for m in messages):
+    current = list(kwargs.get("variables_info") or [])
+
+    def own(m: dict) -> bool:
+        return "variables_info" in m and list(m["variables_info"] or []) == current
+
+    if not any(own(m) for m in messages):
         return dict(kwargs)
-    events = [{k: v for k, v in m.items() if k != "variables_info"} for m in messages]
+    events = [{k: v for k, v in m.items() if k != "variables_info"} if own(m) else m
+              for m in messages]
     return {**kwargs, _HISTORY_KWARG["action"]: dspy.History(messages=events)}
 
 
@@ -1505,6 +1517,28 @@ def extract_history(turns: list[Mapping[str, Any]], max_output_chars: list[int],
 
 #: The keyword each RLM predictor is handed its earlier iterations under, by role.
 _HISTORY_KWARG = {"action": "history", "extract": "repl_history"}
+
+
+def history_entries(role: str, kwargs: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """``(code, output)`` of every finished iteration a predictor call's history holds, oldest first.
+
+    Unlike :func:`call_history_turns`, a message that is not an executed iteration (a caller's own
+    history message, dspy's extract-fallback event) is skipped rather than voiding the whole list,
+    because a progress report should still see the iterations around it.
+    """
+    from dspy.primitives.repl_types import REPLEntry, is_repl_event, split_repl_event
+
+    history = kwargs.get(_HISTORY_KWARG[role])
+    if role == "action":
+        out = []
+        for m in getattr(history, "messages", None) or []:
+            if isinstance(m, dict) and is_repl_event(m):
+                entry = split_repl_event(m)[1]
+                if isinstance(entry, REPLEntry):
+                    out.append((entry.code or "", entry.output or ""))
+        return out
+    return [(e.code or "", e.output or "") for e in getattr(history, "entries", None) or []
+            if isinstance(e, REPLEntry)]
 
 
 def call_history_turns(role: str, kwargs: Mapping[str, Any]) -> list[dict[str, Any]] | None:
@@ -1569,7 +1603,8 @@ def view_history(role: str, turns: list[Mapping[str, Any]], items: Sequence[Any]
             if isinstance(item, Keep | Replace):
                 turn = turns[item.iteration - 1]
                 events.append(build_repl_event(
-                    _event_inputs(turn["variables_info"], turn["label"], kept),
+                    _event_inputs(turn["variables_info"], turn["label"], kept,
+                                  current=variables_info),
                     entry(turn, item)))
             else:
                 events.append(build_repl_event(
