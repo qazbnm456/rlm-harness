@@ -1638,7 +1638,7 @@ class RLMTask:
                    if k in inputs}
         if refused:
             raise ValueError(
-                "RLMTask does not pass these dspy.RLM options: "
+                "RLMTask does not pass these dspy.RLM arguments: "
                 + "; ".join(f"{k!r}: {why}" for k, why in refused.items())
             )
         # Hashed before staging, because staging replaces a `LargeText` with its sandbox path and
