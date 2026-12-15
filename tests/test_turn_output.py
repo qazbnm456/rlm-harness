@@ -189,28 +189,3 @@ def test_a_recorder_that_fails_on_it_thins_the_trace_and_never_fails_the_run(tmp
     events, _ = _run(tmp_path, ["a", "b", "c"], _turns(3), answers=[{"answer": "42"}])
     assert not _live(events)
     assert [e["payload"]["turn"] for e in events if e["type"] == EVENT_MAIN_STEP] == [0, 1, 2]
-
-
-def test_a_callers_earlier_history_is_not_reported_as_this_runs_iterations(tmp_path):
-    """dspy puts a caller's `history=` before this run's iterations. Those are another run's, so
-    they are not reported, and this run's turns still number from 0 and match their main_step."""
-    from dspy.primitives.repl_types import REPLEntry, build_repl_event
-
-    prior = dspy.History(messages=[
-        build_repl_event({"variables_info": [], "iteration": "1/3"},
-                         REPLEntry(reasoning="old", code="old()", output="PRIOR OUTPUT")),
-        {"note": "an application's own history message"},
-    ])
-    path = str(tmp_path / "t.jsonl")
-    lm = scripted_lm([*_turns(3), {"answer": "42"}], adapter=dspy.JSONAdapter())
-    rt.configure(RLMConfig(main_model="x", sub_model="x", interpreter="mock", observe=False,
-                           adapter="json", max_iterations=3, max_retries=1), main_lm=lm, sub_lm=lm)
-    with TraceRecorder(path, run_id="r"):
-        asyncio.run(_Plain(interpreter=ScriptedInterpreter(["a", "b", "c"])).arun(
-            document="hello world", history=prior))
-    events = load_events(path)
-    mains = {e["payload"]["turn"]: e["payload"]["output"]
-             for e in events if e["type"] == EVENT_MAIN_STEP}
-    live = _live(events)
-    assert [e["payload"]["turn"] for e in live] == [0, 1, 2]
-    assert [e["payload"]["output_sha256"] for e in live] == [_sha(mains[t]) for t in range(3)]

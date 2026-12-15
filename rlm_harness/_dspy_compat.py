@@ -1408,16 +1408,10 @@ LEGACY_HISTORY_INPUTS: tuple[str, ...] = ("variables_info", "iteration")
 
 
 def _event_inputs(variables_info: list[str] | None, label: Any,
-                  kept: Sequence[str], current: list[str] | None = None) -> dict[str, Any]:
-    """An earlier event's action inputs. ``variables_info`` goes on it when ``kept`` names it, or
-    when it differs from the ``current`` call's: an event from a caller's ``history=`` was shown
-    another conversation's variables, which the current call does not repeat."""
+                  kept: Sequence[str]) -> dict[str, Any]:
     inputs: dict[str, Any] = {}
     if "variables_info" in kept:
         inputs["variables_info"] = list(variables_info or [])
-    elif (current is not None and variables_info is not None
-          and list(variables_info) != list(current)):
-        inputs["variables_info"] = list(variables_info)
     inputs["iteration"] = label
     return inputs
 
@@ -1480,12 +1474,11 @@ def replay_without_history_variables(rlm: Any) -> bool:
 
 
 def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """An action call's ``kwargs`` with ``variables_info`` taken off this run's earlier events.
+    """An action call's ``kwargs`` with ``variables_info`` taken off every earlier turn's event.
 
     The call keeps its own ``variables_info``; only the replayed turns lose theirs, as
-    :data:`HISTORY_INPUTS` says. An event whose ``variables_info`` differs from the call's came from
-    a caller's ``history=`` (another conversation) and keeps it, and a message that is not an RLM
-    event is left as it is.
+    :data:`HISTORY_INPUTS` says. A message that is not an RLM event is left as it is. Every event is
+    the run's own, because ``arun`` refuses a caller's ``history=`` (``RLM_CALL_TIME_ARGS_REFUSED``).
     """
     import dspy
     from dspy.primitives.repl_types import is_repl_event
@@ -1494,11 +1487,8 @@ def without_history_variables(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     messages = getattr(history, "messages", None)
     if not isinstance(messages, list):
         return dict(kwargs)
-    current = list(kwargs.get("variables_info") or [])
-
     def own(m: Any) -> bool:
-        return (isinstance(m, dict) and is_repl_event(m) and "variables_info" in m
-                and list(m["variables_info"] or []) == current)
+        return isinstance(m, dict) and is_repl_event(m) and "variables_info" in m
 
     if not any(own(m) for m in messages):
         return dict(kwargs)
@@ -1524,9 +1514,9 @@ _HISTORY_KWARG = {"action": "history", "extract": "repl_history"}
 def history_entries(role: str, kwargs: Mapping[str, Any]) -> list[tuple[str, str]]:
     """``(code, output)`` of every finished iteration a predictor call's history holds, oldest first.
 
-    Unlike :func:`call_history_turns`, a message that is not an executed iteration (a caller's own
-    history message, dspy's extract-fallback event) is skipped rather than voiding the whole list,
-    because a progress report should still see the iterations around it.
+    Unlike :func:`call_history_turns`, a message that is not an executed iteration (dspy's
+    extract-fallback event) is skipped rather than voiding the whole list, because a progress report
+    should still see the iterations around it.
     """
     from dspy.primitives.repl_types import REPLEntry, is_repl_event, split_repl_event
 
@@ -1605,8 +1595,7 @@ def view_history(role: str, turns: list[Mapping[str, Any]], items: Sequence[Any]
             if isinstance(item, Keep | Replace):
                 turn = turns[item.iteration - 1]
                 events.append(build_repl_event(
-                    _event_inputs(turn["variables_info"], turn["label"], kept,
-                                  current=variables_info),
+                    _event_inputs(turn["variables_info"], turn["label"], kept),
                     entry(turn, item)))
             else:
                 events.append(build_repl_event(
@@ -1707,6 +1696,24 @@ RLM_RUNTIME_OPTIONS_REFUSED: dict[str, str] = {
                            "the turn watchdog and the JSON-literal aliases; choose the interpreter "
                            "with RLMConfig.interpreter or RLMTask(interpreter=...)",
 }
+
+#: Arguments ``dspy.RLM`` takes per call as if they were inputs, that the kit refuses, each with
+#: why. ``tests/test_dspy_compat.py`` keeps this equal to :func:`call_time_arg_names`.
+RLM_CALL_TIME_ARGS_REFUSED: dict[str, str] = {
+    "history": "an earlier conversation's events go before the run's own iterations, and the trace "
+               "does not record them, so the requests would not verify (every call of such a run "
+               "rendered verified: false); pass an earlier conversation as an input field instead",
+}
+
+
+def call_time_arg_names() -> frozenset[str]:
+    """The arguments ``RLM.forward``/``aforward`` read out of the inputs: ``history`` on 3.5."""
+    try:
+        import dspy
+
+        return frozenset(str(n) for n in getattr(dspy.RLM, "_CALL_TIME_ARGS", ()) or ())
+    except Exception:  # pragma: no cover - defensive: never let this raise
+        return frozenset()
 
 
 def sub_lm_prompt_text(prompt: Any) -> str | None:

@@ -319,9 +319,6 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
         self._recorder = recorder
         #: Finished iterations of this attempt already written as `turn_output`.
         self._reported = 0
-        #: How many iterations the first planner call's history already held: a caller's `history=`
-        #: from an earlier conversation, which dspy puts before this run's iterations.
-        self._prior: int | None = None
         #: Calls started per role in this attempt. A call's `call_key` is its role and that count,
         #: taken when it STARTS, so a call that later fails still holds its key and never hands it on.
         self._started: dict[str, int] = {}
@@ -368,14 +365,8 @@ class _StepCapture(BaseCallback):  # type: ignore[misc, valid-type]
         the string the iteration's `main_step` will carry, so their hashes agree.
         """
         kwargs = inputs.get("kwargs") if isinstance(inputs.get("kwargs"), Mapping) else inputs
+        # Every iteration is this run's: `arun` refuses a caller's `history=`.
         entries = _dspy_compat.history_entries(role, kwargs)
-        if role == ROLE_ACTION:
-            # The first planner call of an attempt has no iteration of its own yet, so whatever its
-            # history holds came from the caller and is not this run's.
-            if self._prior is None:
-                self._prior = len(entries)
-            entries = entries[self._prior:]
-        # The extract call's history holds this run's iterations only.
         attempt = self._position.attempt if self._position is not None else None
         for turn in range(self._reported, len(entries)):
             code, output = entries[turn]
@@ -853,8 +844,7 @@ class _ViewState:
             raw = _dspy_compat.call_history_turns(role, kwargs)
             if role == ROLE_ACTION:
                 # Every action call, with or without a policy: earlier turns lose the
-                # `variables_info` dspy gives each of them (`_dspy_compat.HISTORY_INPUTS`), also
-                # when a caller's `history=` holds messages a policy could not shape.
+                # `variables_info` dspy gives each of them (`_dspy_compat.HISTORY_INPUTS`).
                 kwargs = _dspy_compat.without_history_variables(kwargs)
             if raw is None:
                 if self.policy is not None:
@@ -1643,7 +1633,9 @@ class RLMTask:
         # dspy a `LargeText` it would try to serialise.
         from .large_text import stage_inputs
 
-        refused = {k: why for k, why in _dspy_compat.RLM_RUNTIME_OPTIONS_REFUSED.items() if k in inputs}
+        refused = {k: why for k, why in {**_dspy_compat.RLM_RUNTIME_OPTIONS_REFUSED,
+                                         **_dspy_compat.RLM_CALL_TIME_ARGS_REFUSED}.items()
+                   if k in inputs}
         if refused:
             raise ValueError(
                 "RLMTask does not pass these dspy.RLM options: "

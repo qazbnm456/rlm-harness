@@ -2655,7 +2655,7 @@ class Investigate(RLMTask):
         return None
 ```
 
-`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends what dspy builds, with one difference that every task shares: an earlier iteration of the run is shown without the `variables_info` it was shown at the time. An event from a caller's `history=` keeps its own when it differs from the current call's. The variable previews are the same on every step, and the current call still carries them. dspy repeats them once per earlier iteration, so each request grew by every input's preview (up to 1,000 characters each) on every step, whatever the policy (rlm-harness 2.4.0).
+`history_policy=` on the constructor overrides the class attribute, as `tools=` does. A task that declares neither sends what dspy builds, with one difference that every task shares: an earlier iteration of the run is shown without the `variables_info` it was shown at the time. The variable previews are the same on every step, and the current call still carries them. dspy repeats them once per earlier iteration, so each request grew by every input's preview (up to 1,000 characters each) on every step, whatever the policy (rlm-harness 2.4.0).
 
 ### The built-in policies
 
@@ -2705,6 +2705,10 @@ A wrapper that rewrites the history inside `generate_action.acall` or `extract.a
 2. Move any per-call message the wrapper injected into `turn_note`. It is recorded and shown only on that call.
 3. Remove any recall tool of your own. `read_iteration` replaces it, and its numbering matches the compacted notes.
 4. Read the new fields above (`history_view`, `view`, `turns_finished`, `turn_note`, `view_error`). A trace written with a view needs rlm-harness 2.1.0 or later to render; an earlier version reads it but reports those calls as `verified: False`.
+
+### Passing an earlier conversation
+
+Put it in an input field of the task's signature, such as `conversation: str`. The trace records it with the other inputs, and the planner reads it like any input, as a variable it can inspect. `arun` refuses dspy's `history=` argument (2.5.0): dspy puts those events before the run's own iterations, the trace does not record them, and none of such a run's requests could be re-rendered.
 
 ## Re-rendering what the model was sent
 
