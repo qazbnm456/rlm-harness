@@ -115,6 +115,15 @@ EVENT_CORRECTION = "correction"
 #: An actor finished, or began, checking a scope for corrections (2.2.0, additive in v2). Written by
 #: :func:`record_correction_check`, so "checked, nothing to correct" differs from "never checked".
 EVENT_CORRECTION_CHECK = "correction_check"
+#: One finished iteration, written LIVE when the next predictor call of its attempt starts (2.5.0,
+#: additive in v2): `attempt`, `turn` (0-based, as on `main_step`), `call_key` (the planner call
+#: whose code ran), `output_sha256`, `output_chars`, `output_head` (the first
+#: :data:`TURN_OUTPUT_HEAD_CHARS` characters) and `code_sha256`. A progress signal, never the
+#: record: it holds no full text, a retried attempt keeps its own, and an iteration with no later
+#: call in its attempt (usually a SUBMIT) has none. `main_step` is the record of an iteration.
+EVENT_TURN_OUTPUT = "turn_output"
+#: How much of an iteration's output :data:`EVENT_TURN_OUTPUT` carries as `output_head`.
+TURN_OUTPUT_HEAD_CHARS = 200
 
 #: Written on every `run_start` from 2.2.0: this kit records `correction` events and the per-call
 #: `call_key` they are matched on. A trace without it predates both, so its provenance is unknown,

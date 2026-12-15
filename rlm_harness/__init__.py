@@ -120,6 +120,7 @@ from .trace import (
     EVENT_RUN_START,
     EVENT_SUB_CALL,
     EVENT_TOOL_CALL,
+    EVENT_TURN_OUTPUT,
     EVENT_VIEW_ERROR,
     SubmitRefusal,
     TraceRecorder,
@@ -177,6 +178,8 @@ __all__ = [
     # 2.2.0: what changed, repaired, judged or rejected the model's output, and who checked
     "EVENT_CORRECTION",
     "EVENT_CORRECTION_CHECK",
+    # 2.5.0: each finished iteration, live, as a progress signal (never the record)
+    "EVENT_TURN_OUTPUT",
     "record_correction",
     "record_correction_check",
     "run_corrections",
@@ -305,7 +308,7 @@ __all__ = [
     "compute_memory_use_by_run",
 ]
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 if TYPE_CHECKING:
     # The lazy names below, as type checkers and IDEs should see them. Never executed, so
