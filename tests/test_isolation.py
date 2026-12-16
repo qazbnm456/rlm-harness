@@ -4,10 +4,15 @@ Every `factory` used here MUST be a plain, MODULE-LEVEL function (never a local 
 inside a test) -- `multiprocessing`'s "spawn" start method needs to re-import it in the fresh
 child interpreter, the exact constraint the function under test itself documents.
 """
+import atexit
 import functools
+import json
+import multiprocessing
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -52,6 +57,306 @@ def _sleep_ignoring_sigterm(seconds):
     # the PARENT process and in any other spawned child importing this same module.
     signal.signal(signal.SIGTERM, lambda *a: None)
     time.sleep(seconds)
+
+
+def _note(path, text):
+    """Write ``text`` to ``path`` in one step. The parent reads these files, and the child can be
+    stopped between any two of its instructions: a reader sees the whole text or no file."""
+    with open(f"{path}.tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(f"{path}.tmp", path)
+
+
+_SLEEPER = "import time; time.sleep(600)"
+
+# Says it ignores SIGTERM only once it does. Started and signalled at once it would still end on
+# that SIGTERM, and a test of the SIGKILL that follows would pass without one having been sent.
+_DEAF_SLEEPER = (
+    "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "open(sys.argv[1] + '.tmp', 'w').close(); os.replace(sys.argv[1] + '.tmp', sys.argv[1]); "
+    "time.sleep(600)"
+)
+
+
+def _start_two_processes_then_sleep(started):
+    """What an RLM run does with its sandbox: start processes and wait on them. One ends on
+    SIGTERM and one ignores it; ``started`` gets this process's pid and theirs."""
+    plain = subprocess.Popen([sys.executable, "-c", _SLEEPER])
+    deaf = subprocess.Popen([sys.executable, "-c", _DEAF_SLEEPER, f"{started}.deaf"])
+    while not os.path.exists(f"{started}.deaf"):
+        time.sleep(0.01)
+    _note(started, f"{os.getpid()} {plain.pid} {deaf.pid}")
+    time.sleep(600)
+
+
+def _report_pid_then_sleep(started):
+    _note(started, str(os.getpid()))
+    time.sleep(600)
+
+
+def _ignore_sigterm_then_report(started):
+    # Reported only once the signal is ignored, for the reason `_DEAF_SLEEPER` gives.
+    signal.signal(signal.SIGTERM, lambda *a: None)
+    _note(started, str(os.getpid()))
+    time.sleep(600)
+
+
+def _sleep_then_clean_up(started):
+    try:
+        _note(started, str(os.getpid()))
+        time.sleep(600)
+    except SystemExit:
+        _note(f"{started}.system_exit", "")
+        raise
+    finally:
+        _note(f"{started}.cleaned_up", "")
+
+
+def _swallow_sigterm_and_return(started):
+    try:
+        _note(started, str(os.getpid()))
+        time.sleep(600)
+    except SystemExit:
+        _note(f"{started}.system_exit", "")
+        return "a result"
+
+
+def _swallow_sigterm_and_carry_on(started):
+    while True:
+        try:
+            _note(started, str(os.getpid()))
+            time.sleep(600)
+        except SystemExit:
+            _note(f"{started}.swallowed", "")
+
+
+# Ends on a SIGTERM of its own and on nothing else, and leaves a file saying it got one.
+_SIGTERM_NOTER = """
+import os, signal, sys, time
+
+def note(path):
+    open(path + ".tmp", "w").close()
+    os.replace(path + ".tmp", path)
+
+def on_sigterm(*_):
+    note(sys.argv[1] + ".sigterm")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_sigterm)
+note(sys.argv[1])
+time.sleep(600)
+"""
+
+
+def _wait_for_a_process_that_notes_its_sigterm(started):
+    """Its cleanup waits for a process it started, as a run's waits for its sandbox to close."""
+    noter = subprocess.Popen([sys.executable, "-c", _SIGTERM_NOTER, f"{started}.noter"])
+    try:
+        while not os.path.exists(f"{started}.noter"):
+            time.sleep(0.01)
+        _note(started, f"{os.getpid()} {noter.pid}")
+        time.sleep(600)
+    finally:
+        noter.wait()
+
+
+# Never ends on SIGTERM, and leaves a file for each one it gets: `.sigterm1`, `.sigterm2`.
+_SIGTERM_COUNTER = """
+import os, signal, sys, time
+
+seen = []
+
+def note(path):
+    open(path + ".tmp", "w").close()
+    os.replace(path + ".tmp", path)
+
+def on_sigterm(*_):
+    seen.append(1)
+    note(sys.argv[1] + ".sigterm%d" % len(seen))
+
+signal.signal(signal.SIGTERM, on_sigterm)
+note(sys.argv[1])
+time.sleep(600)  # resumed after each signal, so ten minutes in all
+"""
+
+
+def _clean_up_until_the_group_gets_a_second_sigterm(started):
+    """A cleanup that is still going when a second SIGTERM goes round the child's group. It
+    learns of that one from a process in the group, which got it in the same call."""
+    counter = subprocess.Popen([sys.executable, "-c", _SIGTERM_COUNTER, f"{started}.counter"])
+    while not os.path.exists(f"{started}.counter"):
+        time.sleep(0.01)
+    try:
+        _note(started, f"{os.getpid()} {counter.pid}")
+        time.sleep(600)
+    except SystemExit:
+        _note(f"{started}.system_exit", "")
+        while not os.path.exists(f"{started}.counter.sigterm2"):
+            time.sleep(0.01)
+        # Here and not in a `finally`: a second SIGTERM raised in the loop must not get to it.
+        _note(f"{started}.cleaned_up", "")
+        raise
+
+
+def _leave_on_sigterm_with_a_thread_still_running(started):
+    """Ended by its first SIGTERM at once, with a thread that has not finished: the child then
+    waits for the thread on its way out, as any Python process does. The thread says when that
+    wait has begun, which is after the child last looked for its caller."""
+    deaf = subprocess.Popen([sys.executable, "-c", _DEAF_SLEEPER, f"{started}.deaf"])
+    while not os.path.exists(f"{started}.deaf"):
+        time.sleep(0.01)
+
+    def outlast_the_main_thread():
+        while threading.main_thread().is_alive():
+            time.sleep(0.01)
+        _note(f"{started}.exiting", "")
+        time.sleep(600)
+
+    threading.Thread(target=outlast_the_main_thread).start()
+    _note(started, f"{os.getpid()} {deaf.pid}")
+    time.sleep(600)
+
+
+def _note_at_exit_whether_a_sigterm_handler_is_set(noted):
+    atexit.register(lambda: _note(noted, str(callable(signal.getsignal(signal.SIGTERM)))))
+
+
+def _terminate_a_forked_worker():
+    """What a ``factory()`` with a pool of its own does to a worker it is done with, here before
+    the worker has run at all: on one core the forked process waits for the one that forked
+    it, and that one sends the SIGTERM first. (Linux can pin a process. Elsewhere the worker
+    has usually started, which is the easy case.)"""
+    if hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+    worker = multiprocessing.get_context("fork").Process(target=time.sleep, args=(600,))
+    worker.start()
+    worker.terminate()
+    worker.join()
+    return worker.exitcode
+
+
+def _in_a_forked_process(ask):
+    """What ``ask()`` returns, True or False, in a process forked from this one."""
+    read_end, write_end = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.write(write_end, b"1" if ask() else b"0")
+        finally:
+            os._exit(0)
+    os.close(write_end)
+    os.waitpid(pid, 0)
+    try:
+        return {b"1": True, b"0": False}[os.read(read_end, 1)]
+    finally:
+        os.close(read_end)
+
+
+def _sigterm_is_blocked():
+    return signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+
+
+def _what_a_fork_leaves_of_sigterm():
+    return {
+        "a handler in the forked process": _in_a_forked_process(
+            lambda: callable(signal.getsignal(signal.SIGTERM))
+        ),
+        "blocked in the forked process": _in_a_forked_process(_sigterm_is_blocked),
+        "blocked in the process that forked": _sigterm_is_blocked(),
+    }
+
+
+def _sigterm_is_ignored():
+    return signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+
+
+def _ask_a_forked_process_and_note_at_exit_whether_sigterm_is_ignored(noted):
+    atexit.register(lambda: _note(noted, str(_sigterm_is_ignored())))
+    return _in_a_forked_process(_sigterm_is_ignored)
+
+
+def _sigterm_that_another_thread_takes():
+    """A SIGTERM for this process from a thread that has it blocked, so that another thread
+    takes it, which in the child is the watch. Back once that thread has run the handler in C:
+    that is when Python writes to the wake-up descriptor. What is left is the handler in Python,
+    which the main thread runs at its next step."""
+    taken, tell = os.pipe()
+    os.set_blocking(tell, False)
+    signal.set_wakeup_fd(tell)
+    os.kill(os.getpid(), signal.SIGTERM)
+    os.read(taken, 1)
+    signal.set_wakeup_fd(-1)
+    os.close(taken)
+    os.close(tell)
+
+
+def _fork_while_a_sigterm_arrives(noted, when):
+    """Fork, with one SIGTERM for this process arriving at a chosen point of the fork, and note
+    what that left: of SIGTERM, and of exceptions raised in a fork hook, which Python hands to
+    ``sys.unraisablehook`` instead of to anyone who called. The points are the calls the hooks
+    make to look at the signal mask, to block SIGTERM and to give the mask back. Nothing else of
+    a fork can be stepped into from here, the hooks having been registered before this ran."""
+    raised_in_a_hook = []
+    sys.unraisablehook = lambda unraisable: raised_in_a_hook.append(unraisable.exc_type.__name__)
+    real = signal.pthread_sigmask
+    to_send = [when]
+
+    def pthread_sigmask(how, mask):
+        if to_send == ["as the fork begins"]:
+            to_send.clear()
+            signal.raise_signal(signal.SIGTERM)
+        was = real(how, mask)
+        if to_send and how == signal.SIG_BLOCK and signal.SIGTERM in mask:
+            if to_send.pop() == "with the block on":
+                _sigterm_that_another_thread_takes()
+            else:  # for this thread alone: it waits until the block comes off
+                signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+        return was
+
+    signal.pthread_sigmask = pthread_sigmask
+    try:
+        left = _what_a_fork_leaves_of_sigterm()  # the first of its forks is the one
+    finally:
+        signal.pthread_sigmask = real
+    _note(noted, json.dumps({**left, "raised in a fork hook": raised_in_a_hook}))
+
+
+def _own_sigterm_handler(signum, frame):
+    pass
+
+
+def _set_a_sigterm_handler_then_fork_and_look_for_it():
+    signal.signal(signal.SIGTERM, _own_sigterm_handler)
+    return _in_a_forked_process(
+        lambda: signal.getsignal(signal.SIGTERM) is _own_sigterm_handler
+    )
+
+
+# A forked process runs its hooks in the order they were registered, and this one is registered
+# when the module is imported: in the child that is to find the factory, before the child
+# registers the hook that gives a forked process back what SIGTERM did. So this is the one place
+# a test can send a forked process a SIGTERM that is sure to be sent first.
+_sigterm_the_next_forked_process = False
+
+
+def _sigterm_a_forked_process_before_the_later_hooks():
+    if _sigterm_the_next_forked_process:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_sigterm_a_forked_process_before_the_later_hooks)
+
+
+def _fork_a_process_that_gets_sigterm_before_its_hooks_are_done():
+    """How the forked process ended, as ``Process.exitcode`` would say it."""
+    global _sigterm_the_next_forked_process
+    _sigterm_the_next_forked_process = True
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)  # only a forked process the SIGTERM did not end gets here
+    _sigterm_the_next_forked_process = False
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 
 
 def _allocate_mb(mb):
@@ -132,6 +437,532 @@ def test_sigterm_ignoring_factory_escalates_to_sigkill(monkeypatch):
     assert not proc.is_alive()
 
 
+# ---- what a stopped child leaves behind (POSIX) -------------------------------------------
+
+_posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows has no process group to signal and no SIGTERM a child can catch: a timeout "
+    "there ends the child alone, which is what the docstring says.",
+)
+
+
+@_posix_only
+def test_a_timeout_ends_the_processes_the_child_started(tmp_path):
+    """A consumer ran each request through here with a timeout, and every timeout during a
+    sandbox cell that did not end left a Deno using a whole CPU, with pid 1 for a parent and
+    nothing that would ever stop it: only the child was signalled. The process that ignores
+    SIGTERM is why the SIGKILL goes to the group even when the child itself has already left
+    on the SIGTERM, as this one does."""
+    child, plain, deaf = _pids(_time_out_once_started(tmp_path, _start_two_processes_then_sleep))
+    try:
+        _assert_gone(child)
+        _assert_gone(plain)
+        _assert_gone(deaf)
+    finally:
+        _kill_quietly(child, plain, deaf)
+
+
+@_posix_only
+def test_the_sigterm_goes_to_the_group_as_well(tmp_path):
+    """Not the SIGKILL alone. A process the child started gets the chance to close what it owns
+    that the child gets, and a child whose cleanup waits for that process is waiting for
+    something only the group signal ends: with the SIGTERM sent to the child by pid, the wait
+    lasts the whole grace period and the process is then killed where it stands."""
+    started = _time_out_once_started(
+        tmp_path, _wait_for_a_process_that_notes_its_sigterm, grace_period_s=30.0
+    )
+    try:
+        assert os.path.exists(f"{started}.noter.sigterm"), (
+            "the process the child started was never sent SIGTERM"
+        )
+    finally:
+        _kill_quietly(*_pids(started))
+
+
+@_posix_only
+def test_sigterm_reaches_the_factory_as_system_exit_so_its_cleanup_runs(tmp_path):
+    """A process that left the child's group (one started in its own session, as the kit's
+    Antigravity route starts `agy`) is out of the group signal's reach, and only the code that
+    started it can end it. That code is an ``except`` or a ``finally``, which Python's default
+    for SIGTERM never runs."""
+    started = _time_out_once_started(tmp_path, _sleep_then_clean_up)
+    assert os.path.exists(f"{started}.cleaned_up"), "the factory's `finally` did not run"
+    assert os.path.exists(f"{started}.system_exit"), "the signal was not raised as SystemExit"
+
+
+@_posix_only
+@pytest.mark.parametrize("factory", [_sleep_then_clean_up, _swallow_sigterm_and_return])
+def test_a_child_ended_by_a_sigterm_from_elsewhere_relays_nothing(tmp_path, monkeypatch, factory):
+    """The child turns SIGTERM into ``SystemExit``, and what ``factory()`` raises is relayed and
+    raised in the caller. Relayed here, a `kill` of the child from anywhere would raise
+    ``SystemExit`` in the process that was waiting for it, which for a server's main thread is
+    the server exiting. The caller gets what it got before the child handled the signal, and
+    gets it from a ``factory()`` that caught the exception and returned something as well: a
+    child that was told to stop does not answer. The file is what says the exception got as far
+    as ``factory()``: a child that the signal ended where it stood relays nothing either."""
+    import rlm_harness.isolation as isolation_module
+
+    monkeypatch.setattr(isolation_module, "_RESULT_QUEUE_TIMEOUT_S", 0.5)
+    started = tmp_path / "started"
+
+    def send():
+        _wait_for(started.exists, timeout=60, what="the child to reach its factory")
+        os.kill(int(started.read_text(encoding="utf-8")), signal.SIGTERM)
+
+    sender = _Sender(send)
+    try:
+        with pytest.raises(RuntimeError, match="without delivering a result"):
+            run_in_subprocess(functools.partial(factory, str(started)), timeout_s=120)
+    finally:
+        sender.finish()
+    assert os.path.exists(f"{started}.system_exit"), "the signal was not raised in the factory"
+
+
+@_posix_only
+def test_a_second_sigterm_ends_a_child_that_swallowed_the_first(tmp_path, monkeypatch):
+    """A ``factory()`` with an ``except BaseException`` around its loop swallows the exception
+    the first SIGTERM is raised as, and carries on. Before the child handled the signal, one
+    SIGTERM ended such a child; if every later one were dropped as well, nothing short of
+    SIGKILL would. The second is not raised: it ends the child where it stands."""
+    import rlm_harness.isolation as isolation_module
+
+    monkeypatch.setattr(isolation_module, "_RESULT_QUEUE_TIMEOUT_S", 0.5)
+    started = tmp_path / "started"
+    swallowed = tmp_path / "started.swallowed"
+
+    def send():
+        _wait_for(started.exists, timeout=60, what="the child to reach its factory")
+        pid = int(started.read_text(encoding="utf-8"))
+        os.kill(pid, signal.SIGTERM)
+        _wait_for(swallowed.exists, timeout=60, what="the factory to swallow the first SIGTERM")
+        os.kill(pid, signal.SIGTERM)
+
+    sender = _Sender(send)
+    try:
+        with pytest.raises(RuntimeError, match="without delivering a result"):
+            run_in_subprocess(
+                functools.partial(_swallow_sigterm_and_carry_on, str(started)), timeout_s=120
+            )
+    finally:
+        sender.finish()
+
+
+@_posix_only
+def test_sigterm_does_what_it_did_before_once_the_factory_has_returned(tmp_path):
+    """The handler is there to unwind ``factory()``. Once that has returned with no SIGTERM
+    there is nothing left to unwind, and the child gets back what it started with for the rest
+    of its life, in which it delivers the result: the ignoring it inherited from a caller that
+    ignores SIGTERM, or a handler a module set as it was imported."""
+    noted = tmp_path / "at-exit"
+    run_in_subprocess(
+        functools.partial(_note_at_exit_whether_a_sigterm_handler_is_set, str(noted)),
+        timeout_s=120,
+    )
+    assert noted.read_text(encoding="utf-8") == "False"
+
+
+@_posix_only
+def test_a_child_whose_caller_ignores_sigterm_gets_the_ignoring_back(tmp_path):
+    """What SIGTERM did before the child's handler is not always the default: a child starts
+    with the ignoring of a caller that ignores SIGTERM. That is what it is given back, and what
+    a process forked from it is given, and not the default, which would end both on a signal
+    their caller had arranged for them not to hear."""
+    noted = tmp_path / "at-exit"
+    as_it_was = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        ignored_in_a_forked_process = run_in_subprocess(
+            functools.partial(
+                _ask_a_forked_process_and_note_at_exit_whether_sigterm_is_ignored, str(noted)
+            ),
+            timeout_s=120,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, as_it_was)
+    assert ignored_in_a_forked_process is True
+    assert noted.read_text(encoding="utf-8") == "True"
+
+
+@_posix_only
+def test_a_process_forked_from_the_child_ends_on_sigterm_as_it_did():
+    """The handler that raises SIGTERM in ``factory()`` is the child's, and a forked process
+    inherits every handler. A ``multiprocessing`` worker forked by ``factory()`` then took
+    ``terminate()`` as an exception: it exited with a status of its own instead of by the
+    signal, a worker with an ``except BaseException`` around its loop did not exit at all, and
+    once the child was gone the worker ignored every SIGTERM after the first, having read its
+    dead parent as the dead caller. And a worker sent its SIGTERM before it had run never saw
+    one: Python drops what a forked process was sent before its hooks, when the signal has a
+    Python handler, so the hook that takes the handler away came too late for it."""
+    assert run_in_subprocess(_terminate_a_forked_worker, timeout_s=120) == -signal.SIGTERM
+
+
+@_posix_only
+def test_a_fork_leaves_sigterm_as_it_was_on_both_sides():
+    """The forked process is given back what SIGTERM did as it starts, not at its first
+    SIGTERM: a handler runs when the main thread next gets back to the interpreter, and a
+    worker deep in a call that does not return would not end on the signal that used to end it
+    at once. SIGTERM is blocked across the fork so that none is delivered in between, and a
+    block left in place would be worse than what it is there for: on the far side a worker no
+    SIGTERM ever ends, on the near side a ``factory()`` that no longer hears its own."""
+    assert run_in_subprocess(_what_a_fork_leaves_of_sigterm, timeout_s=120) == {
+        "a handler in the forked process": False,
+        "blocked in the forked process": False,
+        "blocked in the process that forked": False,
+    }
+
+
+@_posix_only
+def test_a_sigterm_sent_to_a_forked_process_before_its_hooks_are_done_still_ends_it():
+    """The hook that gives SIGTERM back is not the first to run in a forked process, and until
+    it has run the child's handler is still set. A SIGTERM delivered then was raised inside
+    whichever hook was running, printed, and dropped, and the worker ran on with its one
+    SIGTERM spent. Blocked from before the fork, it waits until the hook is done instead."""
+    exitcode = run_in_subprocess(
+        _fork_a_process_that_gets_sigterm_before_its_hooks_are_done, timeout_s=120
+    )
+    assert exitcode == -signal.SIGTERM
+
+
+@_posix_only
+@pytest.mark.parametrize(
+    ("when", "raised_in_a_fork_hook"),
+    [
+        ("as the fork begins", ["_Terminated"]),
+        ("with the block on", []),
+        ("as the block comes off", []),
+    ],
+)
+def test_a_sigterm_that_arrives_during_a_fork_leaves_nothing_blocked(
+    tmp_path, monkeypatch, when, raised_in_a_fork_hook
+):
+    """A handler that raises has to have somewhere to raise. During a fork the main thread is in
+    the fork's hooks, and Python prints and drops what a hook raises, after skipping the rest of
+    the hook. Raised at the top of the hook that takes the block off SIGTERM, with the signal
+    taken by the watch thread while the main thread had it blocked, the exception left the main
+    thread with SIGTERM blocked for good, and every process it forked afterwards with it: a
+    worker no SIGTERM ends. So from the moment a fork is noted until the block has come off,
+    the child is told to stop and nothing is raised.
+
+    A SIGTERM before the fork is noted is still raised in the hook, the one case of the three
+    in which anything is. It ends that hook before it has blocked anything, so there is
+    nothing left on: that fork goes unblocked, and no other.
+
+    The child ends as one that swallowed its SIGTERM does, without an answer, which is also what
+    says the signal was sent."""
+    import rlm_harness.isolation as isolation_module
+
+    monkeypatch.setattr(isolation_module, "_RESULT_QUEUE_TIMEOUT_S", 0.5)
+    noted = tmp_path / "noted"
+    with pytest.raises(RuntimeError, match="without delivering a result"):
+        run_in_subprocess(
+            functools.partial(_fork_while_a_sigterm_arrives, str(noted), when), timeout_s=120
+        )
+    assert json.loads(noted.read_text(encoding="utf-8")) == {
+        "a handler in the forked process": False,
+        "blocked in the forked process": False,
+        "blocked in the process that forked": False,
+        "raised in a fork hook": raised_in_a_fork_hook,
+    }
+
+
+@_posix_only
+def test_a_forked_process_keeps_a_sigterm_handler_the_factory_set():
+    """What a forked process is given back is what SIGTERM did before the child's handler, and
+    only in place of that handler. One ``factory()`` set itself is not the child's to undo."""
+    kept = run_in_subprocess(_set_a_sigterm_handler_then_fork_and_look_for_it, timeout_s=120)
+    assert kept is True
+
+
+class _Interrupt(BaseException):
+    """Stands in for KeyboardInterrupt, which pytest would read as the user stopping the run."""
+
+
+@_posix_only
+@pytest.mark.parametrize("where", ["start", "join"])
+def test_an_interrupted_call_ends_the_child_and_what_it_started(tmp_path, monkeypatch, where):
+    """Ctrl-C on the thread that made the call. The child is in its own session, so the
+    terminal's SIGINT no longer reaches it: without this the interrupt left it running, and the
+    interpreter then waited for it on exit. Raised once the child's processes are known to be
+    running, in the wait for the factory and in the step before it, which has already started
+    the child when it is interrupted."""
+    started = tmp_path / "started"
+    real = getattr(multiprocessing.process.BaseProcess, where)
+    calls = []
+
+    def interrupted(self, *args):
+        calls.append(args)
+        if len(calls) > 1:
+            return real(self, *args)  # the reap that follows the kill
+        if where == "start":
+            real(self)
+        _wait_for(started.exists, timeout=60, what="the child to start its processes")
+        raise _Interrupt
+
+    monkeypatch.setattr(multiprocessing.process.BaseProcess, where, interrupted)
+    with pytest.raises(_Interrupt):
+        run_in_subprocess(
+            functools.partial(_start_two_processes_then_sleep, str(started)), timeout_s=120
+        )
+    child, plain, deaf = _pids(started)
+    try:
+        _assert_gone(child)
+        _assert_gone(plain)
+        _assert_gone(deaf)
+    finally:
+        _kill_quietly(child, plain, deaf)
+
+
+@_posix_only
+def test_the_group_is_signalled_before_the_child_is_collected(tmp_path, monkeypatch):
+    """Once the child is collected its pid is free for another process, and both signals go to
+    the process GROUP of that number. So the grace period must not wait with ``join()``, which
+    collects: this is what fails if it is "simplified" to one. ``_popen.returncode`` is
+    ``multiprocessing``'s own record of having collected the child, read here because every
+    public way to ask (``exitcode``, ``is_alive()``) collects it as a side effect."""
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    real = os.killpg
+    sent = []
+
+    def killpg(pgid, sig):
+        sent.append((sig, processes[-1]._popen.returncode))
+        return real(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    _time_out_once_started(tmp_path, _report_pid_then_sleep)
+    assert signal.SIGKILL in [sig for sig, _ in sent], "no SIGKILL went to the group, so this saw nothing"
+    assert [collected for _, collected in sent if collected is not None] == [], (
+        "a signal went to the group of a child that had already been collected"
+    )
+
+
+def _no_such_group(pgid, sig):
+    raise ProcessLookupError
+
+
+@_posix_only
+def test_a_child_with_no_group_to_signal_is_still_asked_to_stop(tmp_path, monkeypatch):
+    """A limit that expires while the child is still starting up finds no group, because the
+    child has not made one yet. The SIGTERM then goes to the child by pid, as it always did:
+    skipping it would take the grace period away from exactly the child that has none."""
+    monkeypatch.setattr(os, "killpg", _no_such_group)
+    started = _time_out_once_started(tmp_path, _sleep_then_clean_up)
+    assert os.path.exists(f"{started}.cleaned_up"), "the child was killed without being asked first"
+
+
+@_posix_only
+def test_a_child_with_no_group_to_signal_is_still_killed(tmp_path, monkeypatch):
+    """And the SIGKILL goes by pid too. Without it the final reap would wait for good on a
+    child that ignores SIGTERM, which is a caller that never gets its TimeoutError: so the call
+    runs on a thread here, and a call that does not come back fails instead of hanging the run."""
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    monkeypatch.setattr(os, "killpg", _no_such_group)
+    outcome = []
+
+    def timed_out_call():
+        try:
+            _time_out_once_started(tmp_path, _ignore_sigterm_then_report, grace_period_s=1.0)
+        except BaseException as exc:  # a failure in it is this test's, not the thread's
+            outcome.append(exc)
+        else:
+            outcome.append(None)
+
+    call = threading.Thread(target=timed_out_call, daemon=True)
+    call.start()
+    call.join(150)
+    try:
+        assert outcome, "the call never came back: its child was not killed"
+        if outcome[0] is not None:
+            raise outcome[0]
+        assert processes[-1].exitcode is not None
+        assert not processes[-1].is_alive()
+    finally:
+        _kill_quietly(*(pid for started in tmp_path.glob("started-?") for pid in _pids(started)))
+
+
+# ---- a caller that is gone (POSIX) ---------------------------------------------------------
+
+# The call, made from a second process so that the caller can be ended. It finds the factory
+# the way a spawned child does: by module name, on the path of the process that started it.
+_CALLER = """
+import functools, importlib, json, sys
+
+sys.path[:] = json.loads(sys.argv[1])
+from rlm_harness.isolation import run_in_subprocess
+
+factory = getattr(importlib.import_module(sys.argv[2]), sys.argv[3])
+run_in_subprocess(functools.partial(factory, sys.argv[4]), grace_period_s=float(sys.argv[5]))
+"""
+
+
+def _start_a_caller(tmp_path, factory, grace_period_s=5.0):
+    """Run ``factory(started)`` with no ``timeout_s`` from a second process, and return that
+    process and the path. What it prints goes to a file: ended by SIGKILL, it leaves
+    ``multiprocessing``'s resource tracker to report leaked semaphores on the stderr it was
+    given, and pytest's is where another test's output is being captured."""
+    started = tmp_path / "started"
+    with open(tmp_path / "caller.log", "w", encoding="utf-8") as log:
+        caller = subprocess.Popen(
+            [sys.executable, "-c", _CALLER, json.dumps(sys.path), __name__, factory.__name__,
+             str(started), str(grace_period_s)],
+            stdout=log, stderr=log,
+        )
+    return caller, started
+
+
+def _end_the_caller_once_started(tmp_path, factory, grace_period_s=5.0):
+    """SIGKILL the CALLER once ``factory(started)`` wrote ``started``, and return that path.
+    SIGKILL because it is the end no code in the caller can do anything about, so whatever ends
+    the child afterwards is the child's own doing."""
+    caller, started = _start_a_caller(tmp_path, factory, grace_period_s)
+    try:
+        _wait_for(
+            started.exists, timeout=120,
+            what=f"the child to reach its factory (see {tmp_path / 'caller.log'})",
+        )
+    finally:
+        caller.kill()
+        caller.wait()
+    return started
+
+
+@_posix_only
+def test_the_child_and_what_it_started_end_with_the_caller(tmp_path):
+    """The caller is what enforces ``timeout_s``, and the child's own session keeps every signal
+    sent to the caller's process group away from it: a few Ctrl-C at a call made off the main
+    thread, a hangup, ``timeout(1)``. Each used to end the child with its caller. Left to the
+    caller alone, each would now end the caller and leave the child and its sandbox running
+    with nothing to stop them, which is the leak this module's timeout was changed to close.
+    The process that ignores SIGTERM is why the child sends its group a SIGKILL on its way out:
+    the thread that would have sent one ends with the child. The grace period is a minute so
+    that the SIGKILL which follows it cannot be what this sees."""
+    child, plain, deaf = pids = _pids(
+        _end_the_caller_once_started(
+            tmp_path, _start_two_processes_then_sleep, grace_period_s=60.0
+        )
+    )
+    try:
+        _assert_gone(child)
+        _assert_gone(plain)
+        _assert_gone(deaf)
+    finally:
+        _kill_quietly(*pids)
+
+
+@_posix_only
+def test_the_factory_gets_to_clean_up_when_the_caller_is_gone(tmp_path):
+    """SIGTERM first, as on a timeout, and for the same reason: a process outside the group is
+    ended by the ``except`` of the code that started it, or by nothing."""
+    started = _end_the_caller_once_started(tmp_path, _sleep_then_clean_up)
+    (child,) = _pids(started)
+    try:
+        _wait_for(
+            lambda: os.path.exists(f"{started}.cleaned_up"), timeout=60,
+            what="the factory's `finally` to run",
+        )
+        _assert_gone(child)
+    finally:
+        _kill_quietly(child)
+
+
+@_posix_only
+def test_a_child_that_ignores_sigterm_still_ends_with_the_caller(tmp_path):
+    """And SIGKILL after the grace period, sent by the watching thread: a ``factory()`` that
+    does not return on the SIGTERM never reaches the code that would send it."""
+    (child,) = _pids(
+        _end_the_caller_once_started(tmp_path, _ignore_sigterm_then_report, grace_period_s=1.0)
+    )
+    try:
+        _assert_gone(child, timeout=60)
+    finally:
+        _kill_quietly(child)
+
+
+@_posix_only
+def test_a_caller_that_dies_after_its_own_sigterm_does_not_cut_the_cleanup_short(tmp_path):
+    """Two rules met here, and each was right alone. A second SIGTERM ends the child where it
+    stands, and the child's watch sends its group a SIGTERM when the caller is gone. So a caller
+    that timed out, sent the first, and died inside the grace period had the watch send the
+    child its second: the cleanup stopped half way, the watching thread died with the child,
+    and the SIGKILL it was about to send never went, so a process that ignores SIGTERM ran on.
+    The first SIGTERM below is what a caller's timeout sends. It is sent from here so that no
+    timeout has to expire at the right moment."""
+    caller, started = _start_a_caller(
+        tmp_path, _clean_up_until_the_group_gets_a_second_sigterm, grace_period_s=60.0
+    )
+    pids = []
+    try:
+        _wait_for(
+            started.exists, timeout=120,
+            what=f"the child to reach its factory (see {tmp_path / 'caller.log'})",
+        )
+        pids = child, counter = _pids(started)
+        os.killpg(child, signal.SIGTERM)
+        _wait_for(
+            lambda: os.path.exists(f"{started}.system_exit"), timeout=60,
+            what="the factory to start cleaning up",
+        )
+        caller.kill()
+        caller.wait()
+        _wait_for(
+            lambda: os.path.exists(f"{started}.cleaned_up"), timeout=30,
+            what="the cleanup to finish after the child's own SIGTERM",
+        )
+        _assert_gone(child)
+        _assert_gone(counter)
+    finally:
+        caller.kill()
+        caller.wait()
+        _kill_quietly(*pids)
+
+
+@_posix_only
+def test_a_caller_that_dies_while_the_child_is_on_its_way_out_still_gets_the_group_killed(tmp_path):
+    """The same caller, dying a moment later: its SIGTERM has ended ``factory()``, and the child
+    is waiting for a thread that has not finished. The child looked for its caller when
+    ``factory()`` ended, and the caller was there. With the handler taken down at that point,
+    the watch's SIGTERM ended the child where it stood, and the watch with it: the process that
+    ignores SIGTERM never got its SIGKILL. So after a SIGTERM the handler stays."""
+    caller, started = _start_a_caller(
+        tmp_path, _leave_on_sigterm_with_a_thread_still_running, grace_period_s=1.0
+    )
+    pids = []
+    try:
+        _wait_for(
+            started.exists, timeout=120,
+            what=f"the child to reach its factory (see {tmp_path / 'caller.log'})",
+        )
+        pids = child, deaf = _pids(started)
+        os.killpg(child, signal.SIGTERM)
+        _wait_for(
+            lambda: os.path.exists(f"{started}.exiting"), timeout=60,
+            what="the child to start waiting for its thread",
+        )
+        caller.kill()
+        caller.wait()
+        _assert_gone(child, timeout=60)
+        _assert_gone(deaf)
+    finally:
+        caller.kill()
+        caller.wait()
+        _kill_quietly(*pids)
+
+
+@_posix_only
+@pytest.mark.parametrize("error", [RuntimeError("can't start new thread"), MemoryError()])
+def test_a_watch_that_cannot_start_does_not_fail_the_call(monkeypatch, error):
+    """Under a ``max_memory_mb`` with no room for one more thread the watch cannot start. It is
+    there for the day the caller dies, and the call it would have failed is here today."""
+    import rlm_harness.isolation as isolation_module
+
+    def no_thread(self):
+        raise error
+
+    monkeypatch.setattr(multiprocessing, "parent_process", object)
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    isolation_module._end_with_the_caller(5.0)
+
+
 def test_local_lambda_fails_with_a_clear_pickling_error_not_a_hang():
     started = time.monotonic()
     with pytest.raises(Exception, match="[Pp]ickl"):
@@ -176,6 +1007,92 @@ def test_cpu_time_limit_s_is_enforced():
 def test_two_sequential_calls_both_succeed_cleanly():
     assert run_in_subprocess(functools.partial(_add, 1, 1)) == 2
     assert run_in_subprocess(functools.partial(_add, 2, 2)) == 4
+
+
+def _time_out_once_started(tmp_path, factory, **options):
+    """Time ``factory(started)`` out AFTER it wrote ``started``, and return that path.
+
+    A limit that expires while the child is still starting up measures nothing, and how long
+    starting takes is the machine's business. So a run that ended before the file existed is
+    repeated with a longer limit, instead of one number being trusted on every machine."""
+    for attempt, timeout_s in enumerate((2.0, 10.0, 60.0)):
+        started = tmp_path / f"started-{attempt}"
+        with pytest.raises(TimeoutError):
+            run_in_subprocess(functools.partial(factory, str(started)), timeout_s=timeout_s, **options)
+        if started.exists():
+            return started
+    pytest.fail("the child never got as far as its factory, so nothing was measured")
+
+
+class _Sender:
+    """Runs ``send`` on a thread while the test's own thread is in the call. What ``send``
+    raises is raised again by `finish`: left to the thread it would be a warning, and a signal
+    that was never sent would leave the test asserting on a child nothing had touched."""
+
+    def __init__(self, send):
+        self._failures = []
+
+        def run():
+            try:
+                send()
+            except BaseException as exc:
+                self._failures.append(exc)
+
+        self._thread = threading.Thread(target=run)
+        self._thread.start()
+
+    def finish(self):
+        self._thread.join()
+        if self._failures:
+            raise self._failures[0]
+
+
+def _pids(started):
+    return [int(pid) for pid in started.read_text(encoding="utf-8").split()]
+
+
+def _wait_for(predicate, *, timeout, what):
+    end = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < end, f"gave up waiting for {what}"
+        time.sleep(0.02)
+
+
+def _alive(pid):
+    """POSIX only, like the tests that use it. A zombie counts as gone: it has exited, and an
+    orphan is collected by whatever runs as pid 1, which in a container may never do it."""
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    if not os.path.isdir("/proc/self"):
+        return True  # no procfs (macOS) to tell a zombie apart
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            return f.read().rsplit(")", 1)[-1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        # Collected while this looked: `open` raises the first once the process is gone, and
+        # `read` raises the second when it was collected after the file was opened.
+        return False
+
+
+def _assert_gone(pid, timeout=5):
+    end = time.monotonic() + timeout
+    while _alive(pid):
+        assert time.monotonic() < end, f"process {pid} is still running"
+        time.sleep(0.05)
+
+
+def _kill_quietly(*pids):
+    """So a failing run does not leave its own processes behind for ten minutes. Only a pid
+    that is still running is signalled: one that is gone may be another process's by now."""
+    for pid in pids:
+        if not _alive(pid):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def _patch_process_capture(monkeypatch, out_list):
