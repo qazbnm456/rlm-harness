@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
+import multiprocessing
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -14,7 +18,7 @@ import pytest
 dspy = pytest.importorskip("dspy")
 
 import rlm_harness
-from rlm_harness import RLMConfig, RLMTask, _dspy_compat, community, configure
+from rlm_harness import RLMConfig, RLMTask, _dspy_compat, community, configure, run_in_subprocess
 from rlm_harness.community import CodexLM, codex_lm
 from rlm_harness.testing import ScriptedInterpreter, submit
 
@@ -31,7 +35,7 @@ def send(**msg):
 def notify(method, **data):
     send(method=method, params={"threadId": "th", "turnId": "tu", **data})
 
-record({"argv": sys.argv[1:], "env": sorted(os.environ), "cwd": os.getcwd()})
+record({"argv": sys.argv[1:], "env": sorted(os.environ), "cwd": os.getcwd(), "pid": os.getpid()})
 for line in sys.stdin.buffer:
     msg = json.loads(line)
     record(msg)
@@ -353,3 +357,72 @@ def test_cancellation_and_queue_deadline_are_shared_between_roles(peer):
     assert len(peer.processes) == 1 and peer.processes[0].poll() is not None
     peer.mode("ok")
     assert CodexLM("id", timeout_s=5)("hi") == ["ok"]
+
+
+def _running(pid):
+    """Asked with no signal that could land on another process. A process that was ended and
+    not collected yet is not running, and in a container an orphan may never be collected."""
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    if not os.path.isdir("/proc/self"):
+        return True  # No procfs, as on macOS, to tell such a process apart.
+    try:
+        return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[-1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False  # Collected while this looked.
+
+
+def _hang_in(tool, root):
+    """A run whose planner answers and whose sub-call never does. Module-level: a spawned child runs it."""
+    class Task(RLMTask):
+        signature = "q: str -> answer: str"
+        output_field = "answer"
+
+    peer = _Server(Path(root), pytest.MonkeyPatch())
+    configure(RLMConfig(main_model="codex/planner", sub_model="codex/leaf", observe=False))
+
+    def query(tools, variables):
+        peer.mode("hang")
+        return submit({"answer": str(tools[tool]("leaf" if tool == "llm_query" else ["leaf"]))})
+
+    return Task(interpreter=ScriptedInterpreter([query])).run(q="check")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="On Windows a run_in_subprocess timeout ends the child alone.")
+@pytest.mark.parametrize(("tool", "grace_period_s", "stopped"),
+                         [("llm_query", 20, True), ("llm_query_batched", 1, False)])
+def test_a_run_in_subprocess_timeout_stops_the_cli_under_llm_query_only(
+    peer, monkeypatch, tool, grace_period_s, stopped
+):
+    """The CLI has a session of its own, so only the call that started it can end it. The timeout
+    reaches that call on the child's main thread, where `llm_query` runs. `llm_query_batched` runs
+    even one prompt on a worker thread: its CLI is left running. That half pins a known limit.
+
+    The first child leaves as soon as it has ended its CLI. The second is killed at the end of the
+    grace period. Both periods stay well under the minute after which the peer stops waiting."""
+    waiting = peer.root / "waiting"
+    join = multiprocessing.process.BaseProcess.join
+    give_up = time.monotonic() + 120
+
+    def join_once_the_cli_waits(self, timeout=None):
+        # The limit counts from the sub-call. How long a child takes to get there varies.
+        while timeout and self.is_alive() and not waiting.exists() and time.monotonic() < give_up:
+            time.sleep(0.01)
+        return join(self, timeout)
+
+    monkeypatch.setattr(multiprocessing.process.BaseProcess, "join", join_once_the_cli_waits)
+    monkeypatch.setenv("TMPDIR", str(peer.root))  # A killed child leaves its CLI's working directory.
+    with pytest.raises(TimeoutError):
+        run_in_subprocess(
+            functools.partial(_hang_in, tool, str(peer.root)), timeout_s=0.1, grace_period_s=grace_period_s
+        )
+    cli = peer.calls(None)[-1]["pid"]
+    collected_by = time.monotonic() + 10
+    while stopped and _running(cli) and time.monotonic() < collected_by:
+        time.sleep(0.05)  # Where nothing tells an ended process from a running one until it is collected.
+    running = _running(cli)
+    if running:
+        os.killpg(cli, signal.SIGKILL)  # The CLI leads its own group.
+    assert running is not stopped

@@ -452,7 +452,10 @@ def subprocess_step_runner(
     own exception is re-raised here. Two limits follow from the isolation:
 
     - Cancelling the awaiting task does not stop the child: it runs, and bills, until it finishes
-      or ``timeout_s`` passes. ``should_stop`` is still checked between items.
+      or ``timeout_s`` passes. On POSIX one Ctrl-C at the terminal does not stop it either: the
+      child has its own session, and the call that waits for it is on a worker thread. More of
+      them end the program, and the child ends itself once its caller is gone.
+      ``should_stop`` is still checked between items.
     - A long item's RLM steps run in the child, so they do not reach a ``recorder_for`` trace,
       which then holds only that item's ``run_start`` and ``run_end``. A short item's single
       ``Predict`` call is never recorded, in this process or another.
