@@ -1768,18 +1768,44 @@ it in a SEPARATE OS PROCESS.
   avoids the corruption class a bare `fork` risks. `spawn` also requires `factory`'s entire import
   chain to be safely re-importable in the fresh interpreter: if `factory` is defined in a script
   run as `__main__`, guard it with `if __name__ == "__main__":`.
-- **A real bug found and fixed during design review**: `multiprocessing.Queue.put()` does not
-  pickle synchronously: a background feeder thread does, and a pickling failure there is logged
-  and silently DROPPED, never raised back to `put()`'s caller, which would leave the parent
-  hanging on `get()` forever. Fixed by having the child explicitly test-pickle its payload
-  synchronously, in its own code, BEFORE ever calling `put()`: falling back to a plain-string
-  `RuntimeError` only if that test-pickle itself fails. The parent's own `queue.get()` also
-  carries its own bounded timeout, independent of the process-level timeout below, as a backstop
-  against an out-of-band kill (e.g. the host OOM-killing the child) that bypasses this
-  primitive's own signal-based escalation entirely.
+- **The child pickles its result itself and sends it through a pipe**, from its main thread, so
+  a result or an exception that cannot be pickled is found there and replaced by a plain-string
+  `RuntimeError` that can. (It went through a `multiprocessing.Queue` at first. `put()` hands
+  the pickling to a background thread, and a failure there is logged and dropped, never raised
+  back to `put()`'s caller, which left the parent waiting: so the child test-pickled first.)
+  The test-pickle is still made, with plain `pickle`, and what is sent is still what the `Queue`
+  wrote, with `multiprocessing`'s own `ForkingPickler`. The two differ on what `multiprocessing`
+  hands between processes: sent as plain `pickle` writes it, a `Connection` in a result reached
+  the caller as the number of one of the caller's own descriptors, which dropping the result
+  then closed. A child that exits without sending anything, as one the host OOM-killed does, is
+  a clear `RuntimeError` as soon as it has exited.
+- **A result of any size comes back, and so does an exception.** The caller reads the result
+  before it waits for the child to exit. It used to wait first, and a child cannot exit with part
+  of its result unwritten: past what a pipe holds (65,536 bytes on Linux) each waited for the
+  other, so the call ran until `timeout_s` and raised `TimeoutError` for a `factory()` that had
+  finished long before, or never came back without one. A consumer hit it with a report for a
+  result; a validation error that quotes its input is large enough too. The caller keeps no
+  sending end of the pipe either, so a child killed while it was writing is the same
+  `RuntimeError` instead of a read that waited for the rest for good. What is left is in the
+  docstring, and is about a process that holds the child's descriptors (one it forked, or started
+  with `os.system`): after such a kill the read lasts as long as that process does.
 - **`timeout_s`** (default `None` = no limit): on expiry the child gets SIGTERM, then
   `grace_period_s` (default `5.0`) to act on it, then SIGKILL, followed by a final reap so no
-  zombie of the child is left. Raises `TimeoutError`.
+  zombie of the child is left. Raises `TimeoutError`. The limit is on the wait for the result and
+  then for the child's exit, which comes after the threads `factory()` left running: a child still
+  there at the limit is stopped and its result discarded, and the `TimeoutError` says that
+  `factory()` had finished. The read itself has no limit: a result that has begun to arrive is
+  read to its end. What a signal handler of the caller's raises during the wait or the read (a
+  watchdog's `TimeoutError`, Ctrl-C) is raised out of the call, with or without a `timeout_s`,
+  and on POSIX the child is stopped first. `multiprocessing`'s own asking after the child
+  loses a `TimeoutError` raised inside it, and the call is in there twice: for an instant every
+  half second, and from the child closing its descriptors until it has exited. The docstring has
+  what happens in each, what a `factory()` that closes the descriptors it inherited does to
+  `timeout_s`, and what is left when something else in the caller's process collects the child
+  first (an `os.waitpid(-1, ...)` anywhere in it).
+- **A process that ignores `SIGCHLD` is refused.** The call raises `RuntimeError` before it starts
+  a child. The kernel collects every child of such a process itself, `multiprocessing` is never
+  told, and each call would leave a `Process` and two descriptors behind for good.
 - **On POSIX a timeout ends what the child started, not only the child.** The child makes its own
   session before `factory()` runs, and both signals go to its process group, so the Deno sandbox of
   an RLM run ends with the child instead of running on with nothing to stop it. (A `factory()` that
@@ -1800,8 +1826,8 @@ it in a SEPARATE OS PROCESS.
   a job send. So a thread in the child watches for the caller's death, however it came, and then
   sends the child's group SIGTERM, and SIGKILL once a `factory()` that was still running has ended
   or the grace period has passed. That thread counts toward `max_memory_mb`: 8 MB under a tight cap
-  and 72 MB under a roomy one, measured on Linux with glibc, so a cap needs that much more room than
-  it did. The docstring has the detail.
+  and 72 MB under a roomy one, measured on Linux with glibc, so `factory()` has that much less room
+  under a cap than the cap says. The docstring has the detail.
 - **`max_memory_mb`/`cpu_time_limit_s`** (default `None` = no cap): opt-in, POSIX-only,
   best-effort resource caps applied inside the child via `resource.setrlimit` before `factory()`
   runs: silent no-ops on a platform without `resource` (Windows). `cpu_time_limit_s`
@@ -1810,18 +1836,19 @@ it in a SEPARATE OS PROCESS.
   memory, and on macOS specifically, the kernel refuses to lower `RLIMIT_AS` from unlimited AT
   ALL (empirically confirmed: every attempted value, from 50 MB to 1000 MB, failed identically
   with `ValueError: current limit exceeds maximum limit`), so this parameter is effectively
-  Linux-only in practice today. Either way it fails LOUDLY: relayed as a clear exception through
-  the same test-pickle-then-relay path as any other error: never silently leaving the cap
-  unenforced. **A second edge case, confirmed on real Linux CI, not just reasoned about**: an
-  aggressively low `max_memory_mb` can starve the relay mechanism itself: the child correctly
-  hits `MemoryError`, but by then is so memory-constrained that `multiprocessing.Queue.put()`'s
-  own internal feeder thread fails to even start (`RuntimeError: can't start new thread`),
-  crashing the child before anything can be relayed. No fallback is possible for this: a
-  resource-exhausted process can't reliably report its own exhaustion through a mechanism
-  (spawning a thread) that itself needs spare resources, so it degrades to the exact same
-  safety net an external kill would (the parent's own bounded `queue.get()` times out and raises
-  a generic "child exited without delivering a result" error). This is the correct, accepted
-  outcome for this scenario, not a bug. The cap was still genuinely enforced.
+  Linux-only in practice today. Either way it fails LOUDLY: relayed as a clear exception, as any
+  other error is: never silently leaving the cap unenforced. **A low cap no longer starves the
+  relay.** The `Queue` the result went through needed a thread of its own, and under a cap with
+  no room for one more stack that thread could not start (`RuntimeError: can't start new
+  thread`, found by a Linux CI run): the child crashed, and the caller got the generic "child
+  exited without delivering a result" error for a child that had hit `MemoryError`. The child
+  now writes from its main thread. Measured on Linux with Python 3.11 to 3.13: a `factory()`
+  that allocates 2000 MB under a cap of 50 raised `MemoryError` in the caller 8 times of 8, where
+  it had been the generic error 8 times of 8, and one that does nothing returned under every cap
+  from 2 MB up, where it had needed 64 to 74. The pickle still takes room for more copies of the
+  result under the same cap: a result that fits and a pickle that does not is a `MemoryError`
+  that says so (a 20 MB `str` was built from a cap of 80 or 90 MB and came back from one of 140
+  or 150).
 - **No process pooling/reuse**: a fresh `multiprocessing.Process` per call, matching
   `run_isolated`'s own "one thread per call, by design: simplest correct answer" precedent,
   transplanted to the process level. A consumer wanting a persistent worker pool builds one using

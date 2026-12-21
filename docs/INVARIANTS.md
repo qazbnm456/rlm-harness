@@ -204,6 +204,135 @@ reason is in the rule.
   something else killed, the first Ctrl-C at a call made off the main thread, a process the
   caller forked, the address space the watching thread takes out of `max_memory_mb`, and
   Windows, where a timeout still ends the child alone.
+- **`run_in_subprocess` reads the result before it waits for the child, and keeps no sending end
+  of the pipe it reads.** A consumer's child returned a report, and the call ran until
+  `timeout_s` and raised `TimeoutError` for a `factory()` that had finished in a fraction of a
+  second. The result went through a `multiprocessing.Queue`: the child could not exit until all
+  of it was written, the caller did not read until the child had exited, and past the 65,536
+  bytes a Linux pipe holds each waited for the other. With no `timeout_s` the call never came
+  back. It is the case `multiprocessing`'s Programming guidelines describe under "Joining
+  processes that use queues". The `Queue` is gone: the child pickles its result and writes it
+  to a `Pipe` from its main thread.
+  1. **The caller reads, then waits for the exit.**
+  2. **The caller closes its copy of the sending end as soon as the child has its own.** Found
+     while confirming the first: the child that was stuck on its write was killed, and the call
+     did not come back, `timeout_s` or not. The `Queue` in the caller held the sending end as
+     well, so the pipe never ended and the read waited for the rest of a message nobody would
+     write. The short message a killed child leaves is an `OSError` from `recv_bytes()`, not the
+     `EOFError` of an empty pipe, and both mean no result.
+  3. **Both waits ask the child itself every half second, not its sentinel alone.** The
+     sentinel is one end of a pipe, and a process that inherited the child's descriptors holds
+     the other: one it forked, or started with `os.system`. The first version of the fix waited
+     on the sentinel and on the result's pipe: a child that had forked a process and died
+     without a result kept a call with no `timeout_s` waiting until that process ended, where
+     the call used to come back whatever the process did. The wait for the exit had the same
+     hole from the start, on the other side: `join(timeout)` waits on the sentinel, so a child
+     that had answered kept a call WITH a `timeout_s` waiting until the limit (5 s of 5,
+     against 0.6 s now).
+  4. **The exit is `join()`'s to report, not the sentinel's.** The same first version asked
+     `is_alive()` as soon as the sentinel was readable. A child's descriptors are closed a
+     moment before it can be collected, and under a `max_memory_mb` 9 to 11 calls of 48 raised
+     `TimeoutError` 0.07 s in, for a child that had answered. `join()` is what the code used
+     before, and it waits that moment out. The wait is `join(timeout)` taken apart, the
+     sentinel and then a `join()` with no limit, for rule 6.
+  5. **The caller asks once whether the child is gone, and acts on that one answer.** Reading
+     first means reading before the last moment the child can be found gone. A wait that ended
+     at the deadline read nothing, the child then sent its result and exited, and the caller
+     called that a child that "exited without delivering a result". So a child found gone with
+     nothing read gets a second look at the pipe. A review found that, by holding the caller
+     between the two, and a second review found the same hole one line on: the second look and
+     the timeout each asked `is_alive()` for themselves, and a child that exited between the
+     two askings got neither. Waiting for the exit first, the old code had no such moment.
+  6. **A child that something else collected is gone, and is not signalled.** A caller that
+     ignores `SIGCHLD`, or an `os.waitpid(-1, ...)` anywhere in its process, collects the child
+     first, and `is_alive()` is true of that child for ever. The loop that rule 3 put around
+     the wait for the exit asked `is_alive()` and nothing else. It spun a core until
+     `timeout_s` (4 s of 4, where the old code came back at once), discarded the result it had
+     read, and signalled a pid that had been free for all that time: the reuse that signalling
+     before collecting exists to prevent. A `join()` that comes back once the descriptors are
+     closed and leaves no exit code is that child, when the kernel says so: rule 9. (The old
+     code raised `TimeoutError` for it too, with or without a `timeout_s`. The call now returns
+     what the child sent, unless it can see beforehand that `SIGCHLD` is ignored, which it
+     refuses: rule 10.) That has a cost, which is `multiprocessing`'s in such a process and
+     which nothing public undoes: it never learns that the child exited, and keeps the
+     `Process` and two descriptors of every call. Under a limit of 1024 descriptors the 508th
+     call of a caller that ignored `SIGCHLD` failed with `Too many open files` (Linux, Python
+     3.13), which is what rule 10 came from. Before, no such caller got as far as a second
+     call. And the rule stops short of a child that left a process holding
+     its descriptors. The sentinel stays quiet, so the call waits for that process (7 s for
+     one that slept 7), and with a `timeout_s` it runs to the limit, discards the result and
+     signals the pid, as the old code did (4 s of 4, for both). An exception raised in the
+     waiting thread during that wait signals it too.
+  7. **What crosses is what the `Queue` sent: checked with plain `pickle`, written with
+     `ForkingPickler`.** The first version sent plain `pickle`'s bytes, on the reasoning that
+     the child had always test-pickled with it. The test-pickle was the check, and never what
+     was sent. `ForkingPickler` has reducers of its own for what `multiprocessing` hands
+     between processes, and plain `pickle` copies a `Connection` as the number of its
+     descriptor: the caller was handed a result that held a descriptor of the caller's own,
+     and closed it when the result was dropped, where the call used to raise. `ForkingPickler`
+     alone is not the answer either. It accepts a `socket`, which plain `pickle` refuses, and
+     an exception that held one came back as the `OSError` of the caller's unpickling in place
+     of its own type and text.
+  8. **"No result" is what the pipe itself raises, and no other `OSError`.** The read runs on
+     the caller's thread, and `except OSError` around it caught what a signal handler of the
+     caller's raised there: a watchdog's `TimeoutError` is an `OSError`. The exception was
+     lost. The call returned the result as if nothing had been raised, or waited out
+     `timeout_s` for a child whose message nobody was reading, and with no `timeout_s` it did
+     not come back. That broke rule 4 of the entry above this one: an exception in the waiting
+     thread stops the child, and then goes on to the caller.
+  9. **Gone is found out, and never read off a wait that came back.** Rule 8 again, one step
+     on, and inside the standard library this time: `multiprocessing` collects a child within
+     an `except OSError` that answers "no exit code yet". The fix for rule 6 took a `join()`
+     that had come back for a child that was gone, and with no `timeout_s` the whole wait was
+     one `join()`. A watchdog's `TimeoutError` 2 s into it ended the call with the child's
+     result, as if nothing had been raised, and left the child running, where the old code
+     had at least stopped it. A `factory()` that closes the descriptors it inherited put a
+     call with a `timeout_s` in the same `join()`, and that one was told the child had "exited
+     without delivering a result" while it ran on. So the wait for a child that still holds
+     its descriptors is on the sentinel, however long, where an exception raised in the waiting
+     thread goes on to the caller. The `join()` that follows the sentinel has no limit, and
+     `timeout_s` does not reach it: a moment for a child that is exiting, the rest of its life
+     for one whose `factory()` closed its descriptors (6 s for one that slept 6, with a
+     `timeout_s` of 1). When that `join()` comes back with nothing, the kernel is asked
+     (`os.waitpid(pid, os.WNOHANG)`): no longer a child of this process is rule 6, and still
+     there is a `join()` that was cut short, which is a `RuntimeError` that says so, with the
+     child stopped. The exception that cut it short cannot be had back. Two places are left
+     where an exception is lost, both inside that `except OSError`. That `join()`, when the
+     child has exited by the time the kernel is asked: the call returns as if nothing had been
+     raised. And the instant of each `is_alive()`: of 20000 exceptions raised into a loop of
+     nothing else, about 9000 were discarded (Linux, Python 3.11 to 3.13). The call asks once
+     every half second, and what lands there is lost.
+  10. **A process that ignores `SIGCHLD` is refused before any child is started.** Rule 6 let
+     that caller through to its result, at the cost named there, and the cost came due far from
+     its cause: the 508th call, `Too many open files`, and nothing in it about `SIGCHLD`.
+     Before rule 6 the same caller got a `TimeoutError` from every call, for a `factory()` that
+     had finished. Neither says what is wrong, so the call says it, as a `RuntimeError`, on
+     `signal.getsignal(signal.SIGCHLD)` read when the call is made. That is Python's record of
+     the signal. Measured on Linux with Python 3.11 to 3.13: it knows a `SIGCHLD` that was
+     ignored before Python started, and it answered `SIG_DFL` for one that C code had set. The
+     other way round too: for an inherited one that C code had set back to the default it went
+     on answering `SIG_IGN`, and the call was refused in a process that no longer ignored the
+     signal, until `signal.signal` set it. So rule 6 stays, for the one it cannot see and for
+     an `os.waitpid(-1, ...)` elsewhere in the caller's process, which nothing shows
+     beforehand. With a thread of the caller in one, all six calls of a run returned, and those
+     of them that the thread collected before the call did (three to six, in nine runs) left
+     two descriptors each. A child that left a process holding its descriptors took the 7 s
+     that process slept, or the 4 s of its `timeout_s`.
+
+  `tests/test_isolation.py` pins all but the fourth, and each test was run against the code with
+  its line removed and failed. Nothing pins the fourth as itself: a wait on the sentinel in its
+  place fails one test, and fails it for the forked process of rule 3. The Windows half of rule
+  8, the `BrokenPipeError` of a pipe whose other end is closed, is from the source of
+  `multiprocessing.connection` and has not been run from here: what settles it is the Windows
+  job of `ci.yml`, where `test_child_exiting_without_relaying_raises_a_clear_error_not_a_hang`
+  reads such a pipe. What this does not do is in the docstring: a read that has begun is not
+  bounded by `timeout_s`, and a process that holds the child's descriptors holds the sending end
+  as it holds the sentinel. A result is still discarded when the child has not exited by
+  `timeout_s`, as it always was, and the `TimeoutError` now says so instead of "factory() did
+  not finish". One thing came with all this. The relay needs no thread, so a low `max_memory_mb`
+  gets its `MemoryError` back where it got the generic "exited without delivering a result", and
+  the pickle, which takes room for more copies of the result under the same cap, is a
+  `MemoryError` of its own when there is no room for it.
 - **`import rlm_harness` must not import dspy.** `RLMTask` and `configure` are lazy
   re-exports in `__init__.py` (PEP 562). Don't make them eager. Every lazy name is ALSO imported
   under the `if TYPE_CHECKING:` block beside `__getattr__`. Without it, pyright (1.1.414, on the

@@ -38,15 +38,24 @@ from __future__ import annotations
 import multiprocessing
 import os
 import pickle
-import queue as _queue_module
 import signal
 import threading
+import time
 from collections.abc import Callable
+from multiprocessing.reduction import ForkingPickler
 from typing import TypeVar
 
 T = TypeVar("T")
 
-_RESULT_QUEUE_TIMEOUT_S = 5.0
+#: How often a wait asks the child itself whether it is still there. What wakes the wait is the
+#: child's sentinel, and a process that holds the child's descriptors can keep the sentinel
+#: quiet: see `_wait_for_a_result`.
+_LIVENESS_CHECK_S = 0.5
+
+#: What ``Connection.recv_bytes()`` says of a message that ends short of its length: an
+#: ``OSError`` of no subclass with this text, in CPython 3.11 to 3.13. See `_received`. The
+#: test of a child killed part way through its result fails on a Python that words it otherwise.
+_SHORT_MESSAGE = "got end of file during message"
 
 #: POSIX. There the child makes its own session, so one signal to its process group reaches
 #: every process it started that stayed in the group. Windows has neither call, and nothing
@@ -64,7 +73,7 @@ class _Terminated(SystemExit):
 def _wait_for_exit(sentinel, timeout: float | None = None) -> None:
     """Wait until the process behind ``sentinel`` is gone, for ``timeout`` seconds at most.
     Unlike ``join()`` this does not collect it. Imported here so that importing the kit does not
-    load the module: by the time anything waits, the call's own ``Queue`` has."""
+    load the module: by the time anything waits, the call's own ``Pipe`` has."""
     from multiprocessing import connection
 
     connection.wait([sentinel], timeout=timeout)
@@ -226,7 +235,7 @@ def _end_with_the_caller(grace_period_s: float) -> None:
 
 def _child_entrypoint(
     factory: Callable[[], object],
-    result_queue,
+    sender,
     max_memory_mb: int | None,
     cpu_time_limit_s: float | None,
     grace_period_s: float,
@@ -242,7 +251,7 @@ def _child_entrypoint(
         # setrlimit() call can itself fail (e.g. a platform/OS rejecting a requested limit that's
         # already below the interpreter's own baseline virtual-memory footprint -- observed in
         # practice on macOS as `ValueError: current limit exceeds maximum limit`) -- without this,
-        # such a failure would crash the child BEFORE anything reaches the relay queue, and the
+        # such a failure would crash the child BEFORE anything is relayed, and the
         # parent would see only the generic "child exited without delivering a result" message,
         # obscuring the real, fixable cause (an unsatisfiable requested limit, not an OOM kill).
         if max_memory_mb is not None or cpu_time_limit_s is not None:
@@ -274,33 +283,64 @@ def _child_entrypoint(
         raise
     except BaseException as exc:  # never swallowed -- always relayed, same posture run_isolated
         # takes for its own thread-bridged call.
-        payload = ("error", exc)
         try:
-            pickle.dumps(payload)
+            relayed = _pickled(("error", exc))
         except BaseException:
             # The real exception isn't picklable (e.g. it holds an open file handle or a lock as
-            # an attribute) -- proven SYNCHRONOUSLY, right here, by the same operation that will
-            # actually pickle it, rather than discovering this asynchronously in Queue's feeder
-            # thread (where a pickling failure is logged and silently DROPPED, never raised back
-            # to the put() caller -- the parent would then hang on get() forever, having no way
-            # to know the child "succeeded" at nothing). The fallback is built from plain strings,
-            # always picklable.
-            payload = ("error", RuntimeError(f"{type(exc).__name__}: {exc}"))
-        result_queue.put(payload)
-        return
+            # an attribute). The fallback is built from plain strings, always picklable.
+            relayed = _pickled(("error", RuntimeError(f"{type(exc).__name__}: {exc}")))
+    else:
+        try:
+            relayed = _pickled(("ok", result))
+        except MemoryError:
+            # The pickle takes room for more copies of the result, under the same ``max_memory_mb``.
+            # A result that fits and a copy that does not is a shortage of memory, and said to
+            # be one: the message below would send the caller looking for what cannot be pickled.
+            relayed = _pickled(
+                (
+                    "error",
+                    MemoryError(
+                        "factory() succeeded but there was no memory left to pickle its result "
+                        f"of type {type(result).__name__!r} for the caller"
+                    ),
+                )
+            )
+        except BaseException:
+            relayed = _pickled(
+                (
+                    "error",
+                    RuntimeError(
+                        f"factory() succeeded but its result of type {type(result).__name__!r} "
+                        "is not picklable, so it cannot be relayed back to the parent process"
+                    ),
+                )
+            )
+    # Pickled here and written by this thread, so a failure of either is raised here. Through a
+    # ``multiprocessing.Queue``, which this used, both were a second thread's: one more stack
+    # under ``max_memory_mb``, and a pickling failure that was logged and dropped while the
+    # caller waited. The write returns once the last byte is in the pipe, which for a message
+    # larger than the pipe holds is not before the caller reads.
+    sender.send_bytes(relayed)
 
-    payload = ("ok", result)
-    try:
-        pickle.dumps(payload)
-    except BaseException:
-        payload = (
-            "error",
-            RuntimeError(
-                f"factory() succeeded but its result of type {type(result).__name__!r} is not "
-                "picklable, so it cannot be relayed back to the parent process"
-            ),
-        )
-    result_queue.put(payload)
+
+def _pickled(payload) -> memoryview:
+    """What the child sends for ``payload``: what the ``multiprocessing.Queue`` this replaced
+    sent for it, after the check the child made before it.
+
+    Two picklers, as there were, because they differ on what ``multiprocessing`` itself hands
+    between processes. Plain ``pickle`` copies a ``Connection`` as the NUMBER of its descriptor.
+    Sent that way, the caller was handed a result holding a descriptor of its own, and closed it
+    when the result was dropped. ``ForkingPickler``, which the ``Queue`` wrote with, sends an
+    offer to hand the descriptor over; the child is gone before the caller can take it up, so
+    the caller's unpickling raises (an ``OSError``: ``FileNotFoundError`` where it was
+    measured, on Linux, and ``ConnectionRefusedError`` through the ``Queue``). The check comes
+    first because it refuses more than ``ForkingPickler`` does. A ``socket`` is that same offer
+    to ``ForkingPickler``, and an exception that holds one would reach the caller as the
+    ``OSError`` in place of itself. Plain ``pickle`` refuses both, and so the caller is told
+    that the result "is not picklable", or gets the exception's own text.
+    """
+    pickle.dumps(payload)
+    return ForkingPickler.dumps(payload)
 
 
 def _signal_group(process, sig: int) -> bool:
@@ -343,6 +383,187 @@ def _stop(process, grace_period_s: float) -> None:
         process.join()
 
 
+def _wait_for_a_result(process, receiver, deadline: float | None) -> None:
+    """Wait until the child has sent something or closed its end of the pipe, has exited, or
+    ``deadline`` (on ``time.monotonic()``'s clock) has passed, whichever comes first.
+
+    The child's sentinel is one end of a pipe, and a process that inherited the child's
+    descriptors holds the other end too, as it holds the sending end of the result's pipe: one
+    the child forked, or started with ``os.system``. (Not one started with ``subprocess``, which
+    closes them.) While such a process lives neither pipe says anything when the child exits. A
+    child that had forked one and then died without a result kept a call with no ``timeout_s``
+    waiting until that process ended. So the child itself is asked every `_LIVENESS_CHECK_S`,
+    which collects it once it is gone.
+    """
+    from multiprocessing import connection
+
+    while process.is_alive():
+        if deadline is None:
+            wait_s = _LIVENESS_CHECK_S
+        else:
+            wait_s = min(deadline - time.monotonic(), _LIVENESS_CHECK_S)
+            if wait_s <= 0:
+                return
+        if connection.wait([receiver, process.sentinel], wait_s):
+            return
+
+
+def _gone_by(process, deadline: float | None) -> bool:
+    """Wait for the child to be gone, and give up at ``deadline``. True when it is gone, False
+    when it is still there.
+
+    The caller asks once and acts on the answer, for the second look at the pipe and for the
+    timeout alike. Asked twice, a child that sends its result and exits between the two is
+    alive to the first and gone to the second: no second look, no timeout, and a result left
+    in the pipe behind "exited without delivering a result".
+
+    Gone is something found out, and never that a wait has come back. ``multiprocessing``
+    collects a child inside an ``except OSError`` that answers "no exit code yet", and what a
+    signal handler of the caller's raises in the waiting thread is very often an ``OSError``:
+    a watchdog's ``TimeoutError`` is one. So a ``join()`` that has come back says nothing by
+    itself. With no ``timeout_s`` the whole wait was one ``join()``, and such an exception
+    ended it without a trace: the call returned the result, and the child ran on.
+
+    So the wait for a child that still holds its descriptors, however long, is on its sentinel,
+    where an exception raised in this thread goes on to the caller. It is taken in slices of
+    `_LIVENESS_CHECK_S` with the child asked between them, for the reason `_wait_for_a_result`
+    asks it: a child that had answered and left a process holding its descriptors kept a call
+    waiting until its ``timeout_s``. Each asking is an instant inside that same
+    ``except OSError``, here and in `_wait_for_a_result`, and an exception that lands in one
+    is lost.
+
+    Once the sentinel says the descriptors are closed, a ``join()`` with no limit collects the
+    child. No limit means not ``deadline`` either: a moment for a child that is exiting, and
+    as long as it runs for one whose ``factory()`` closed the descriptors it inherited. Still
+    ``join()``, and not ``is_alive()``: the descriptors are closed a moment before
+    the child can be collected, and asked in that moment it is still alive. ``join()`` waits
+    that moment out. When it comes back with nothing, the kernel is asked, by
+    `_no_longer_a_child`, which of two things happened. The child is no longer this process's
+    to collect: something else collected it (an ``os.waitpid(-1, ...)`` anywhere in the
+    caller's process, a ``SIGCHLD`` ignored where `_refuse_a_caller_that_ignores_sigchld`
+    cannot see it). That child is gone, and has to be known
+    as gone, because ``is_alive()`` is true of it for ever: a loop on ``is_alive()`` spun a core
+    until ``timeout_s``, and the pid the timeout then signalled had been free to become
+    another process's for all that time. Or the child is still there, and then it was the
+    ``join()`` that was cut short, by an exception that cannot be had back: an error that says
+    so is raised in its place, and the caller stops the child as it does for any other.
+
+    What this leaves is a child that something else collected while a process that holds its
+    descriptors lives. The sentinel is quiet and ``multiprocessing`` knows nothing, so the
+    call waits for that process, and with a ``timeout_s`` it runs to the limit, discards the
+    result and signals the child's pid, which is no longer the child's.
+    """
+    from multiprocessing import connection
+
+    while process.is_alive():
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is None:
+            wait_s = _LIVENESS_CHECK_S
+        else:
+            wait_s = max(0.0, min(remaining, _LIVENESS_CHECK_S))
+        # Looked at once even with no time left: a child whose descriptors are closed is on
+        # its way out or already collected, and neither is a child to stop.
+        if connection.wait([process.sentinel], wait_s):
+            process.join()
+            if process.is_alive() and not _no_longer_a_child(process):
+                raise RuntimeError(
+                    "run_in_subprocess: the wait for the child to exit was cut short, and the "
+                    "child is still there. An OSError raised in the waiting thread, as a "
+                    "signal handler's is (a watchdog's TimeoutError, for one), is discarded "
+                    "inside multiprocessing's own wait and cannot be raised again: this "
+                    "stands in for it"
+                )
+            return True
+        if remaining is not None and remaining <= 0:
+            return False
+    return True
+
+
+def _no_longer_a_child(process) -> bool:
+    """Whether the kernel has nothing left of the child for this process to collect: asked
+    directly, and only once ``multiprocessing`` has failed to collect a child whose descriptors
+    are closed. Its own asking answers "no exit code yet" both for a child that something else
+    collected and for a wait that an exception cut short, and one is a child that is gone and
+    the other a child that is still running.
+
+    True as well when this very call collects the child: it exited after a ``join()`` that was
+    cut short. It is gone, and ``multiprocessing`` is left believing otherwise, as it is of a
+    child that something else collected.
+    """
+    if os.name != "posix":
+        # Not reached, from the source of ``multiprocessing.popen_spawn_win32`` and not from a
+        # run: its wait has no ``except``, so a ``join()`` that comes back has the exit code.
+        return True
+    try:
+        pid, _ = os.waitpid(process.pid, os.WNOHANG)
+    except ChildProcessError:
+        return True
+    return pid != 0
+
+
+def _refuse_a_caller_that_ignores_sigchld() -> None:
+    """Raise, before any child is started, in a process that ignores ``SIGCHLD``.
+
+    The kernel collects every child of such a process itself, and ``multiprocessing`` is never
+    told that this one exited. The call used to raise ``TimeoutError`` there, for a
+    ``factory()`` that had finished. Once it knew such a child from one that is still there
+    (`_no_longer_a_child`), it returned the result, and every call left a ``Process`` and two
+    descriptors behind that nothing public releases: under a limit of 1024 descriptors the
+    508th call failed with ``Too many open files``, which names no cause. So the cause is named
+    here, at the first call.
+
+    What is asked is Python's own record of the signal, read when the call is made. Measured
+    on Linux with Python 3.11 to 3.13: it knows a ``SIGCHLD`` that was already ignored when
+    Python started, it answers from any thread, and it does not know one that C code set
+    (``SIG_DFL`` was its answer). That one, and an ``os.waitpid(-1, ...)`` elsewhere in the
+    caller's process, still reach `_no_longer_a_child`. Nor does it know that C code has set
+    an inherited one back to the default: it went on answering ``SIG_IGN``, and the call was
+    refused in a process that no longer ignored the signal. What the message says to do works
+    there as well.
+    """
+    sigchld = getattr(signal, "SIGCHLD", None)  # Windows has none, and no such collecting
+    if sigchld is not None and signal.getsignal(sigchld) is signal.SIG_IGN:
+        raise RuntimeError(
+            "run_in_subprocess: this process ignores SIGCHLD, so the kernel collects every "
+            "child itself and multiprocessing is never told that one has exited: each call "
+            "would leave a Process and two descriptors behind for good. Nothing was started. "
+            "signal.signal(signal.SIGCHLD, signal.SIG_DFL) restores the default"
+        )
+
+
+def _received(receiver) -> bytes | None:
+    """The message the child sent, or None: it sent nothing, or only part of one.
+
+    Read only when there is something to read, because a child that is still running has sent
+    nothing yet and a read would wait for it. The end of the pipe is something to read too, and
+    the pipe ends with the child because the caller keeps no sending end of its own. A child
+    that was killed part way through its message leaves a short one, and ``recv_bytes()``
+    raises that as ``OSError``, where an empty pipe is ``EOFError``.
+
+    Only what the pipe itself raises is taken for "no result", and not ``OSError`` as a
+    class. The read runs in the caller's thread, where a signal handler of the caller's can
+    raise, and what a watchdog raises is ``TimeoutError``, an ``OSError``. Caught here it was
+    lost: the call returned the result as if nothing had been raised, or waited out
+    ``timeout_s`` for a child whose message nobody was reading. It goes on to the caller, which
+    stops the child first, as it does for an interrupt.
+
+    ``poll()`` is inside the ``try`` for Windows: there it asks ``PeekNamedPipe`` with nothing
+    around the call to catch the ``BrokenPipeError`` of a pipe whose other end is closed. (From
+    the source of ``multiprocessing.connection``, not from a run. The Windows job of ``ci.yml``
+    settles it: a child that exits without a result leaves such a pipe, and
+    ``test_child_exiting_without_relaying_raises_a_clear_error_not_a_hang`` reads it.)
+    """
+    try:
+        if receiver.poll():
+            return receiver.recv_bytes()
+    except (EOFError, BrokenPipeError):
+        pass
+    except OSError as exc:
+        if type(exc) is not OSError or exc.args != (_SHORT_MESSAGE,):
+            raise
+    return None
+
+
 def run_in_subprocess(
     factory: Callable[[], T],
     *,
@@ -375,7 +596,72 @@ def run_in_subprocess(
 
     ``timeout_s`` (default ``None`` = no limit): on expiry the child gets SIGTERM, then
     ``grace_period_s`` (default ``5.0``) to act on it, then SIGKILL, followed by a final reap so
-    no zombie of the child is left. Raises ``TimeoutError``, once the child is gone.
+    no zombie of the child is left. Raises ``TimeoutError``, once the child is gone. The limit
+    is on the wait for the result and, after it, on the wait for the child to exit, which comes
+    after the threads ``factory()`` left running. A child still there at the limit is stopped
+    and its result goes with it, as it always did: the caller has read that result by then, and
+    the ``TimeoutError`` says that ``factory()`` finished. The read itself has no limit. A
+    result that has begun to arrive is read to its end, so a child that is stopped part way
+    through sending one (SIGSTOP, a frozen cgroup) holds the call past ``timeout_s``, where
+    the limit used to end any child that was still there. Nor, on POSIX, does the limit reach
+    a child whose ``factory()`` closed the descriptors it inherited (``os.closerange``).
+    Closed descriptors are how the call knows a child is on its way out, so it waits for that
+    one to exit for as long as it runs (the 6 s one slept, with ``timeout_s=1``) and then says
+    it exited without delivering a result. Stopped by an exception in the waiting thread, it
+    gets no grace period either, because the grace period waits on the same descriptors:
+    SIGKILL follows SIGTERM at once, and a ``finally`` in ``factory()`` did not run. Neither
+    is new. (Linux, Python 3.13.)
+
+    **A result of any size comes back, and so does an exception.** The child sends it through a
+    pipe when ``factory()`` has finished, and the caller reads it before it waits for the child
+    to exit. It used to wait for the exit first, and a child cannot exit with part of its result
+    unwritten: past what the pipe holds, each waited for the other (65,536 bytes on Linux, which
+    a ``str`` of 65,508 characters was the first to exceed). The call then ran until
+    ``timeout_s`` and raised ``TimeoutError`` for a ``factory()`` that had finished long before,
+    and with no ``timeout_s`` it did not come back. The caller keeps no sending end of the pipe
+    either: a child killed while it was writing its result is the "exited without delivering a
+    result" error below, where the read used to wait for the rest for good, ``timeout_s`` or
+    not. What is left is about a process that holds the child's descriptors: one the child
+    forked, or started with ``os.system``, though not one started with ``subprocess``, which
+    closes them. It holds the sending end as well, so after a kill like that the read lasts as
+    long as that process does (measured: the 6 s one slept, with ``timeout_s=3``). And while it
+    lives the child's exit has to be asked for, which is done every half second. A child that
+    exits without a result is noticed within that, and so is one that has answered: with
+    ``timeout_s=5`` such a call came back after 0.6 s, where it had taken the 5. One more
+    process can hold the sending end: one forked in the caller, by another thread of it, in the
+    moment between the pipe being made and the caller closing its copy (with a fork placed
+    there, the same kill left a read that lasted the 6 s that process slept). Measured on
+    Linux with Python 3.11 to 3.13. The pipe and the wait are the same calls on Windows, where
+    this has not been run.
+
+    What comes back is what the ``multiprocessing.Queue`` this went through would have sent,
+    which is not everything. A result or an exception that plain ``pickle`` refuses is a
+    ``RuntimeError`` that says so, or that carries the exception's type and text. One that
+    holds a ``multiprocessing`` ``Connection`` pickles as an offer to hand a descriptor over,
+    which a child that has exited cannot keep: the caller's unpickling raises an ``OSError``
+    (``FileNotFoundError`` where it was measured, on Linux). And an exception that pickles but
+    cannot be rebuilt from its pickle, as one whose ``__init__`` takes more than the message it
+    passes on, is the ``TypeError`` of the rebuilding. All three are as they were.
+
+    **A process that ignores ``SIGCHLD`` is refused**: the call raises ``RuntimeError`` before
+    it starts anything. The kernel collects every child of such a process itself, and
+    ``multiprocessing`` is never told that the child exited. The call used to raise
+    ``TimeoutError`` there whatever the child had done. Let through, it returned the result and
+    left a ``Process`` and two descriptors behind for good, which nothing public releases:
+    under a limit of 1024 descriptors the 508th call failed with ``Too many open files``. What
+    is asked is ``signal.getsignal``, which also knows a ``SIGCHLD`` that was ignored before
+    Python started.
+
+    **Something else in the caller's process can still collect the child first**, where the
+    call cannot see it beforehand: an ``os.waitpid(-1, ...)`` anywhere, or a ``SIGCHLD`` that C
+    code set to be ignored. The call then finds out from the kernel that the child is gone and
+    returns what it sent, at the price above: a ``Process`` and two descriptors for every call
+    so collected. And a child that leaves a process holding its descriptors is then not known
+    to be gone while that process lives. The call waits for it (7 s for one that slept 7), and
+    with a ``timeout_s`` it runs to the limit, discards the result and signals the child's pid,
+    which is no longer the child's. So does an exception raised in the waiting thread while it
+    waits. Measured on Linux with Python 3.13, with a thread of the caller in
+    ``os.waitpid(-1, 0)``.
 
     **On POSIX a timeout ends what the child started, not only the child.** The child makes its
     own session before ``factory()`` runs (``os.setsid()``), and both signals go to its process
@@ -442,7 +728,20 @@ def run_in_subprocess(
     - **The terminal's Ctrl-C no longer reaches the child**, which has no controlling terminal.
       A call on the main thread still ends its child, because any exception raised in the thread
       that is waiting (``KeyboardInterrupt`` included) stops the child the way a timeout does
-      before it propagates. A call on any other thread never sees the interrupt: its child runs
+      before it propagates. That covers the read of the result and the wait for the child's
+      exit, with or without a ``timeout_s``, and what a signal handler of the caller's raises
+      there, a watchdog's ``TimeoutError`` for one. One place discards it:
+      ``multiprocessing``'s own asking after the child, which answers "no exit code yet" to
+      any ``OSError`` raised inside it, and a ``TimeoutError`` is one. The call is in there for
+      an instant every half second, and what lands in one of those is lost: the call waits on.
+      (Of 20000 raised into a loop of nothing but ``is_alive()``, about 9000 were lost. Linux,
+      Python 3.11 to 3.13.) And it is in there from the child closing its descriptors to its
+      exit, which is a moment, or as long as the child runs if ``factory()`` closed them
+      itself. After that one the call asks the kernel: a child that is still there is stopped,
+      and the call raises a ``RuntimeError`` that says its wait was cut short, since the
+      exception itself cannot be had back. A child that has exited by then is a call that
+      returns as if nothing had been raised. A call on any other
+      thread never sees the interrupt: its child runs
       on, and the program waits for it, until ``factory()`` finishes, ``timeout_s`` passes, or
       more interrupts end the program, which ends the child as above (two to five in all where
       it was measured, by the Python version, 3.11 to 3.13, and by what the main thread was
@@ -474,74 +773,103 @@ def run_in_subprocess(
     maximum limit`` outright (confirmed directly: tried 50, 200, 500, and 1000 MB on macOS
     14.2.1/arm64, all failed identically; `RLIMIT_CPU` on the same platform succeeded normally).
     Setting the resource caps happens INSIDE the same try/except as ``factory()`` itself, so this
-    failure is relayed to the caller as a clear ``ValueError`` (via the same test-pickle-then-
-    relay path as any other error): a caller passing ``max_memory_mb`` on macOS should expect
+    failure is relayed to the caller as a clear ``ValueError`` (pickled and relayed as any
+    other error is): a caller passing ``max_memory_mb`` on macOS should expect
     this raised outright, NOT a silently-unenforced cap and NOT actual memory enforcement.
     Effectively, `max_memory_mb` is Linux-only in practice today; `cpu_time_limit_s` is not.
 
-    **A second real, empirically-confirmed edge case (found via a real Linux CI run, not
-    reasoning alone): an aggressively low ``max_memory_mb`` can starve the relay mechanism
-    itself.** On a platform where ``RLIMIT_AS`` genuinely enforces (Linux), the child correctly
-    hits ``MemoryError``, but by that point it may be so memory-constrained that
-    ``multiprocessing.Queue.put()``'s own internal feeder thread fails to even START
-    (``RuntimeError: can't start new thread``), crashing the child before ANYTHING can be
-    relayed. There is no viable fallback for this: a resource-exhausted process cannot reliably
-    report its own resource exhaustion through a mechanism (spawning a thread) that itself needs
-    spare resources. This is handled correctly, not silently: it degrades to the exact same
-    safety net an external kill would (the parent's own bounded ``queue.get()`` times out and
-    raises the generic "child exited without delivering a result" error), but a caller should
-    expect THIS outcome, not a specific ``MemoryError``, as one real possibility when
-    ``max_memory_mb`` is set low enough to matter.
+    **The relay needs no thread, so a low ``max_memory_mb`` no longer starves it.** The result
+    used to go through a ``multiprocessing.Queue``, whose ``put()`` starts a thread, and under a
+    cap with no room for one more stack that thread could not start (``RuntimeError: can't
+    start new thread``, found by a Linux CI run): the child crashed before anything was
+    relayed, and the caller got the generic "exited without delivering a result" error for a
+    child that had hit ``MemoryError``. The child now pickles and writes from its main thread.
+    Measured on Linux with Python 3.11, 3.12 and 3.13: a ``factory()`` that does nothing
+    returned under every cap tried, from 2 MB up, where it had needed 64, 70 and 74 MB, and one
+    that allocates 2000 MB under a cap of 50 raised ``MemoryError`` in the caller 8 times of 8,
+    where it had been the generic error 8 times of 8. What the relay does need is the pickle,
+    which takes room for more copies of the result under the same cap. A result that fits and
+    a pickle that does not is raised in the caller as a ``MemoryError`` that says so (seen with
+    a 20 MB ``str``: built from a cap of 80 or 90 MB, and back in the caller from one of 140 or
+    150. The figures moved with the Python version, and they depend on what the child has
+    imported). The generic error was not seen in any of those runs. It is still what a child
+    ends as when it cannot pickle even the error.
 
     **The thread that watches for the caller's death counts toward ``max_memory_mb``**, as any
     thread ``factory()`` starts does. Measured on Linux x86-64 with glibc 2.39: 72 MB under a
     cap with about 140 MB or more to spare when the thread starts, 64 of them address space
     the allocator reserves for a second thread, and 8 MB, the thread's stack, under a tighter
     one, where the allocator is refused and does without (in 2 runs of 90 it got its 64 MB
-    there as well). The thread is started after the cap is set for that reason. So a cap
-    needs that much more room than it did. The smallest one a ``factory()`` that does nothing
-    returns under went up by 7 to 9 MB on Python 3.11, 3.12 and 3.13, and a
-    cap in between now gets the "exited without delivering a result" error above: the watch
-    took the one stack there was room for, and the relay's thread could not start. A cap with no
-    room for the watch's stack leaves the child without the watch.
+    there as well). The thread is started after the cap is set for that reason. So
+    ``factory()`` has that much less room under a cap than the cap says. A cap with no room for
+    the watch's stack leaves the child without the watch, and the call goes on.
     """
+    _refuse_a_caller_that_ignores_sigchld()
     ctx = multiprocessing.get_context("spawn")
-    result_queue = ctx.Queue()
-    process = ctx.Process(
-        target=_child_entrypoint,
-        args=(factory, result_queue, max_memory_mb, cpu_time_limit_s, grace_period_s),
-    )
-    try:
-        process.start()
-        process.join(timeout_s)
-    except BaseException:
-        # Ctrl-C on this thread, or anything else raised in it while it waits. On POSIX the
-        # child is in its own session, so the terminal's SIGINT reached this process and not
-        # the child: left alone it would run on, and the interpreter would wait for it on exit.
-        # `start()` is in here for an interrupt that lands after the child exists and before
-        # the wait begins; `is_alive()` is False for a process that never started.
-        if _HAS_GROUPS and process.is_alive():
-            _stop(process, grace_period_s)
-        raise
-
-    if process.is_alive():
-        _stop(process, grace_period_s)
-        raise TimeoutError(
-            f"run_in_subprocess: factory() did not finish within {timeout_s}s "
-            f"(terminated, then killed after a {grace_period_s}s grace period)"
+    receiver, sender = ctx.Pipe(duplex=False)
+    with receiver:
+        process = ctx.Process(
+            target=_child_entrypoint,
+            args=(factory, sender, max_memory_mb, cpu_time_limit_s, grace_period_s),
         )
+        gone = False
+        try:
+            # The caller's copy of the sending end is closed as soon as the child has its own.
+            # Kept open, it would keep the pipe from ever ending: a child killed part way through
+            # its message then left a read that waited for the rest for good. (On Windows the
+            # copy made for the child stays in this process until the child takes it, as it
+            # unpickles its arguments: from the source of ``multiprocessing.reduction``, not
+            # from a run.)
+            with sender:
+                process.start()
+            deadline = None if timeout_s is None else time.monotonic() + timeout_s
+            # The result is read BEFORE the child is waited for. A child with more to send than
+            # the pipe holds cannot exit until it has been read, so waiting for its exit first
+            # was two processes waiting for each other.
+            _wait_for_a_result(process, receiver, deadline)
+            relayed = _received(receiver)
+            gone = _gone_by(process, deadline)
+            if relayed is None and gone:
+                # A second look, now that the child is gone and has written all it ever will. A
+                # wait that ended at the deadline found nothing to read, and a child that then
+                # sent its result and exited before it was asked about was reported as one that
+                # had exited without a result.
+                relayed = _received(receiver)
+        except BaseException:
+            # Ctrl-C on this thread, or anything else raised in it while it waits. On POSIX the
+            # child is in its own session, so the terminal's SIGINT reached this process and not
+            # the child: left alone it would run on, and the interpreter would wait for it on
+            # exit. `start()` is in here for an interrupt that lands after the child exists and
+            # before the wait begins; `is_alive()` is False for a process that never started.
+            # The read is in here too, for what a signal handler of the caller's raises in it.
+            if _HAS_GROUPS and not gone and process.is_alive():
+                _stop(process, grace_period_s)
+            raise
 
-    try:
-        status, payload = result_queue.get(timeout=_RESULT_QUEUE_TIMEOUT_S)
-    except _queue_module.Empty:
-        # The process already exited (we're past the join() above) but left nothing on the
-        # queue -- an out-of-band kill (e.g. the host OOM-killing it) that bypassed this
-        # function's own signal-based escalation entirely. Never hang; synthesize a clear error.
+        if not gone:
+            _stop(process, grace_period_s)
+            if relayed is None:
+                what = f"factory() did not finish within {timeout_s}s"
+            else:
+                # Said as what it is: the caller has the result in hand here, and "did not
+                # finish" sends it looking at a ``factory()`` that did.
+                what = (
+                    f"factory() finished and its result was read, but the child had not exited "
+                    f"within {timeout_s}s, so the result is discarded"
+                )
+            raise TimeoutError(
+                f"run_in_subprocess: {what} (terminated, then killed after a {grace_period_s}s grace period)"
+            )
+
+    if relayed is None:
+        # The child exited and sent nothing, or was killed before it had sent all of it: an
+        # out-of-band kill (e.g. the host OOM-killing it) that bypassed this function's own
+        # signal-based escalation entirely. Never hang; synthesize a clear error.
         raise RuntimeError(
             "run_in_subprocess: child process exited without delivering a result -- likely "
             "killed by an external signal (OOM) or crashed before the result could be relayed"
-        ) from None
-
+        )
+    status, payload = ForkingPickler.loads(relayed)
     if status == "error":
         raise payload
     return payload
