@@ -451,6 +451,23 @@ def test_a_structured_call_gets_the_schema_and_the_finish_tool(agy):
     assert "excludeDefaultComponents: true\n" in frontmatter
 
 
+def test_switching_between_roles_never_reuses_the_other_toolset(agy):
+    """An identical system prompt can accompany both a structured and a plain request."""
+    lm = agy.lm()
+    fmt = {"type": "json_schema", "schema": {"type": "object"}}
+    agy.answer(_ok("ok", structured_output={"answer": "ok"}))
+    for schema in (None, fmt, None):
+        _complete(lm, prompt="/question", system="Same prompt", response_format=schema)
+    for call, allowed in zip(agy.calls(), ("[]", "[finish]", "[]"), strict=True):
+        frontmatter, body = _agent_body(call["agent_text"])
+        assert body == "Same prompt"
+        assert [line for line in frontmatter.splitlines() if line.startswith("tools:")] == [
+            f"tools: {allowed}"
+        ]
+        assert "--disable-slash-commands" in call["argv"]
+        assert ("--json-schema" in call["argv"]) == (allowed == "[finish]")
+
+
 def test_the_structured_answer_is_structured_output_and_never_the_joined_response(agy):
     """`response` JOINS every attempt of a call, rejected JSON included (measured: three
     documents after two failed validations), so it is never what reaches dspy."""
@@ -954,8 +971,8 @@ def test_every_call_starts_agy_without_a_variable_that_moves_the_bill(agy, monke
     assert name in agy.calls()[-1]["env_keys"], "allow_api_key=True no longer passes it through"
 
 
-@pytest.mark.parametrize("timeout_s", [None, float("inf"), float("nan"), 0, -1.0, "600"],
-                         ids=["none", "infinite", "nan", "zero", "negative", "string"])
+@pytest.mark.parametrize("timeout_s", [None, float("inf"), float("nan"), 0, -1.0, "600", True, 10**30],
+                         ids=["none", "infinite", "nan", "zero", "negative", "string", "bool", "overflow"])
 def test_a_deadline_that_is_not_a_finite_number_above_zero_is_refused_when_built(agy, timeout_s):
     """`None` used to raise `TypeError` at the first call, and an infinite deadline
     `OverflowError` only once both slots were busy. The control is every other test's deadline."""

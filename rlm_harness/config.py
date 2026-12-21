@@ -389,8 +389,7 @@ class RLMConfig:
     # prevents the replay, and the per-LM one is the narrower change. It reaches only the LMs
     # ``configure()`` BUILDS: an injected ``main_lm``/``sub_lm`` is used verbatim, as every other
     # injected-LM rule here says, so pass ``dspy.LM(…, cache=False)`` yourself if you build one.
-    # ``ClaudeAgentLM`` and ``AntigravityLM`` need nothing: each defaults ``cache=False`` in its own
-    # constructor.
+    # Each community adapter defaults to ``cache=False`` in its own constructor.
     disable_history: bool = True
     lm_cache: bool = False
 
@@ -480,6 +479,12 @@ class RLMConfig:
     @classmethod
     def from_env(cls) -> RLMConfig:
         """Build configuration from environment variables.
+
+        Values are parsed before routing. For each community prefix, ``configure()`` passes
+        only the model ID to its adapter. API credentials, endpoint, dialect, max tokens,
+        HTTP timeout, LM cache and role-specific LM kwargs apply only to plain LMs it builds.
+        To change a subscription deadline inject an adapter built with ``timeout_s=``.
+        Task budgets and sandbox timeouts remain independent of model routing.
 
         Recognised variables (all optional except where a sane default is shown):
 

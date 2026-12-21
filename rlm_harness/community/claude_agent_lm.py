@@ -7,8 +7,8 @@ way dspy calls a custom LM. Each LM call is one stateless `query()` through the 
 subscription login: the officially sanctioned path for individual subscribers, as opposed
 to the blocked OAuth-token-against-the-API routes. Every call is a pure completion: no
 agent loop, no tools, no filesystem access, no settings leakage (`tools=[]`,
-`setting_sources=[]`, `--strict-mcp-config`), so rlm-harness's sandbox stays the only place code
-runs. `max_turns` is
+`setting_sources=[]`, `--strict-mcp-config`, `--disable-slash-commands`). A structured call uses
+the SDK's own StructuredOutput tool. The CLI can still add environment metadata. `max_turns` is
 1 for a plain completion, 8 when structured `output_format` needs the SDK's extra validation
 round.
 
@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import json
 import logging
 import os
@@ -61,7 +62,7 @@ from typing import TYPE_CHECKING, Any
 import dspy
 
 from ..trace import current_recorder
-from . import _note_constructed, _route
+from . import _note_constructed, _route, _validate_timeout
 
 if TYPE_CHECKING:  # annotations only, never imported at runtime (the SDK is an optional extra)
     from claude_agent_sdk import ClaudeAgentOptions, ResultMessage
@@ -300,7 +301,10 @@ def _user_prompt(messages: list[dict[str, Any]]) -> str:
     be unreachable code. The system prompt arrives in `Request.system` instead.
     """
     if len(messages) == 1:
-        return str(messages[0].get("content", ""))
+        text = str(messages[0].get("content", ""))
+        # With slash commands disabled, the CLI in SDK 0.1.61 still answers a leading slash
+        # locally with "Unknown command". Use the same role label as for history in that case.
+        return f"User: {text}" if text.lstrip().startswith("/") else text
     parts = [f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}" for m in messages]
     parts.append("Assistant:")
     return "\n\n".join(parts)
@@ -427,6 +431,15 @@ def _looks_rate_limited(text: str) -> bool:
     return _RATE_LIMIT_RE.search(text.lower()) is not None
 
 
+def _check_api_key(allow_api_key: bool) -> None:
+    if os.environ.get("ANTHROPIC_API_KEY") and not allow_api_key:
+        raise RuntimeError(
+            "ANTHROPIC_API_KEY is set: the Claude Code CLI silently prefers it over your "
+            "subscription OAuth, so this run would bill API credit. Unset it (or pass "
+            "allow_api_key=True if that is genuinely what you want)."
+        )
+
+
 class _ClaudeAgentCall:
     """One SDK call, as both engines need it: ``Request`` in, ``lm15.Response`` out.
 
@@ -436,12 +449,15 @@ class _ClaudeAgentCall:
     protocol surfaces, and the LM holds them.
     """
 
-    def __init__(self, *, model: str, alias: str, timeout_s: float, cwd: str | None) -> None:
+    def __init__(
+        self, *, model: str, alias: str, timeout_s: float, cwd: str | None, allow_api_key: bool
+    ) -> None:
         self._model = model
         self._alias = alias
         # End-to-end deadline per call, INCLUDING time queued behind the semaphore.
         self._timeout_s = timeout_s
         self._cwd = cwd
+        self._allow_api_key = allow_api_key
 
     def complete(self, request: Any) -> Any:
         """``Engine.complete``: one SDK call, synchronously. Used by the sub-LM seat, which
@@ -495,8 +511,10 @@ class _ClaudeAgentCall:
             max_turns=8 if output_format else 1,
             output_format=output_format,
             setting_sources=[],
-            extra_args={"strict-mcp-config": None},
-            env={"CLAUDE_CODE_MAX_RETRIES": "2"},
+            # A plain subquery can start with a slash. Without this flag the CLI can expand
+            # it into a built-in skill. With no MCP servers there is also nothing to defer.
+            extra_args={"strict-mcp-config": None, "disable-slash-commands": None},
+            env={"CLAUDE_CODE_MAX_RETRIES": "2", "ENABLE_TOOL_SEARCH": "false"},
             cwd=self._cwd,
         )
         async with _bridge().semaphore:
@@ -592,16 +610,23 @@ class _ClaudeAgentCall:
     async def _query_once(
         self, user_prompt: str, options: ClaudeAgentOptions
     ) -> tuple[ResultMessage, str]:
+        # The environment can change after configure(), while queued or before a retry.
+        _check_api_key(self._allow_api_key)
         sdk = _require_claude_agent_sdk()
         result: ResultMessage | None = None
-        async for message in sdk.query(prompt=user_prompt, options=options):
-            if isinstance(message, sdk.ResultMessage):
-                result = message
-            else:
-                # Every other message type used to be dropped here, and one of them says whether
-                # this call is being charged past the subscription's included limit. See
-                # `_note_rate_limit`: it only RECORDS, and never changes what this method returns.
-                _note_rate_limit(sdk, message)
+        async with contextlib.aclosing(sdk.query(prompt=user_prompt, options=options)) as messages:
+            async for message in messages:
+                if isinstance(message, sdk.ResultMessage):
+                    result = message
+                elif getattr(message, "subtype", None) == "init":
+                    # The CLI can load account connectors independently of settings. Stop at
+                    # the first sign of drift, without logging any private connector names.
+                    data = message.data
+                    allowed = {"StructuredOutput"} if options.output_format else set()
+                    if data.get("mcp_servers") or set(data.get("tools") or ()) - allowed:
+                        raise RuntimeError("ClaudeAgentLM received unexpected tools or MCP servers")
+                else:
+                    _note_rate_limit(sdk, message)
         if result is None:
             raise RuntimeError("claude-agent-sdk produced no ResultMessage")
         if result.is_error or result.subtype != "success":
@@ -693,12 +718,8 @@ class ClaudeAgentLM(dspy.LM):
         # Fail fast at construction (with the install hint) rather than deep inside a call.
         _require_claude_agent_sdk()
         _note_constructed("ClaudeAgentLM")
-        if os.environ.get("ANTHROPIC_API_KEY") and not allow_api_key:
-            raise RuntimeError(
-                "ANTHROPIC_API_KEY is set: the Claude Code CLI silently prefers it over your "
-                "subscription OAuth, so this run would bill API credit. Unset it (or pass "
-                "allow_api_key=True if that is genuinely what you want)."
-            )
+        _check_api_key(allow_api_key)
+        _validate_timeout("ClaudeAgentLM", timeout_s)
         # `n` is the one sampling kwarg that is NOT ignored since the engine migration: dspy
         # spawns one SDK call per candidate. Warn rather than refuse (see the class docstring),
         # and warn HERE because the engine is handed one request at a time and never sees `n`.
@@ -712,7 +733,9 @@ class ClaudeAgentLM(dspy.LM):
                 n, n, n,
             )
         full_model = f"{SUBSCRIPTION_PREFIX}{model}"
-        call = _ClaudeAgentCall(model=full_model, alias=model, timeout_s=timeout_s, cwd=cwd)
+        call = _ClaudeAgentCall(
+            model=full_model, alias=model, timeout_s=timeout_s, cwd=cwd, allow_api_key=allow_api_key,
+        )
         # `cache=False` unless the caller says otherwise, and that default is load-bearing.
         # `dspy.LM` defaults it to True, and an engine-backed LM is "managed", so dspy WOULD now
         # consult its cache for a subscription call that never touched one before 1.17.0. The kit's

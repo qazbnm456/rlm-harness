@@ -1,8 +1,7 @@
 """Language models that run on a vendor's consumer sign-in through the vendor's own tool.
 
-**These routes work as of the dates in ``rlm_harness/community/README.md`` and are not guaranteed to
-keep working.** A vendor can change its terms or how it enforces them at any time, and a breach can
-suspend the account. This kit is not affiliated with any vendor. Whether a workload fits your plan's
+**The dates in ``rlm_harness/community/README.md`` mark terms reviews. Availability can change.**
+A vendor can change its terms or how it enforces them at any time. A breach can suspend the account. This kit is not affiliated with any vendor. Whether a workload fits your plan's
 terms is yours to check, and the README quotes what each vendor has said.
 
 ``ROUTES`` is the one table ``configure()`` reads to route a model string by its prefix
@@ -61,6 +60,13 @@ ROUTES: tuple[Route, ...] = (
         example="gemini-3.8-flash-medium",
         vendor_permission=NOT_EXPLICIT,
     ),
+    Route(
+        prefix="codex/",
+        module="rlm_harness.community.codex_lm",
+        attr="CodexLM",
+        example="gpt-5.4",
+        vendor_permission=NOT_EXPLICIT,
+    ),
 )
 
 
@@ -79,6 +85,18 @@ def _route(attr: str) -> Route:
 
 _noted: set[str] = set()
 _noted_lock = threading.Lock()
+
+
+def _validate_timeout(adapter: str, timeout_s: float) -> None:
+    """Reject unusable deadlines before any worker starts or waits for a slot."""
+    if (
+        isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+        or not 0 < timeout_s <= threading.TIMEOUT_MAX
+    ):
+        raise ValueError(
+            f"{adapter} timeout_s must be a finite number of seconds above 0 "
+            f"and at most {threading.TIMEOUT_MAX}"
+        )
 
 
 def _note_constructed(attr: str) -> None:

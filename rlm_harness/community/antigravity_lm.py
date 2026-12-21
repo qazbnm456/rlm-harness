@@ -100,15 +100,12 @@ install script puts it (`TARGET_DIR="$HOME/.local/bin"`; settle with
 
 from __future__ import annotations
 
-import asyncio
 import atexit
 import hashlib
 import json
 import logging
-import math
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -119,7 +116,15 @@ from typing import Any
 
 import dspy
 
-from . import _note_constructed, _route
+from . import _note_constructed, _route, _validate_timeout
+from ._cli import (
+    _Cancelled,
+    _CliCall,
+    _kill,
+    _request_to_prompts,
+    _schema_of,
+    _start_options,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,10 +140,6 @@ AGY_PREFIX = _route("AntigravityLM").prefix
 #: Default Credentials, which bills a Google Cloud project. The other auth-looking names in the
 #: binary were measured to have no effect on this path (module docstring).
 _BILLING_ENV = ("GEMINI_API_KEY", "AGY_ADC_AUTH")
-
-#: How often the thread running an awaited call checks whether its awaiting task was cancelled,
-#: both while the call is queued for a slot and while `agy` runs.
-_CANCEL_POLL_S = 0.05
 
 #: Politeness cap, shared by every instance in the process (the main and sub seat alike).
 #: dspy.RLM's `llm_query_batched` would otherwise fan eight threads of CLI spawns at one personal
@@ -254,100 +255,9 @@ def _workspace() -> _Workspace:
         return _WORKSPACE
 
 
-def _user_prompt(messages: list[dict[str, Any]]) -> str:
-    """Flatten dspy's message list into the ONE user message a print-mode turn takes.
-
-    dspy.RLM sends one user message per call on both seats, so the single-message case is the
-    live one; the flatten is the general case for a consumer's own `Predict` with demos or
-    history, and matches `ClaudeAgentLM`'s.
-    """
-    if len(messages) == 1:
-        return str(messages[0].get("content", ""))
-    parts = [f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}" for m in messages]
-    parts.append("Assistant:")
-    return "\n\n".join(parts)
-
-
-def _message_text(message: Any) -> str:
-    """The text of one ``lm15.Message``, refusing a part a text prompt cannot carry."""
-    texts: list[str] = []
-    for part in message.parts:
-        text = getattr(part, "text", None)
-        if text is None:
-            raise TypeError(
-                f"AntigravityLM cannot send a {type(part).__name__} part: each call sends one text "
-                f"prompt. Use a plain dspy.LM for multimodal input."
-            )
-        texts.append(str(text))
-    return "".join(texts)
-
-
-def _request_to_prompts(request: Any) -> tuple[str | None, str]:
-    """``(system prompt, user prompt)`` from an ``lm15.Request``. lm15 carries the system prompt
-    in its own field (the planner seat arrives with one, the sub-LM seat with ``None``)."""
-    messages = [{"role": m.role, "content": _message_text(m)} for m in (request.messages or ())]
-    return (request.system or None, _user_prompt(messages))
-
-
-def _schema_of(response_format: Any) -> dict[str, Any] | None:
-    """The JSON Schema to enforce, or ``None`` for a plain completion.
-
-    dspy canonicalises the kit's pydantic `response_format` into ``{"type": "json_schema",
-    "schema": {...}}`` before the engine sees it, so the dict is the live case; a class is read
-    too, for a caller assembling a `Request` by hand. A schema whose root is not an object is
-    dropped rather than passed: `agy` refuses one at startup with exit code 1, per its changelog.
-    """
-    if response_format is None:
-        return None
-    if isinstance(response_format, dict):
-        schema = response_format.get("schema")
-    else:
-        to_schema = getattr(response_format, "model_json_schema", None)
-        schema = to_schema() if callable(to_schema) else None
-    if isinstance(schema, dict) and schema.get("type") == "object":
-        return schema
-    return None
-
-
 def _token_count(usage: dict[str, Any], key: str) -> int:
     value = usage.get(key)
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-
-def _start_options() -> dict[str, Any]:
-    # POSIX: its own session, so `_kill` can end `agy` and everything it started with one
-    # `killpg`. The cost is that the terminal's Ctrl-C no longer reaches it (see the class
-    # docstring). Windows needs no group for that: `taskkill /T` walks the tree instead.
-    # Measured on `agy` 1.5.0 (Linux, 2026-11-11): a print-mode call ran as ONE process, with
-    # nothing else in its session, so this guards a version that starts something rather than
-    # one observed to.
-    if os.name == "nt":
-        return {}
-    return {"start_new_session": True}
-
-
-def _kill(proc: subprocess.Popen) -> None:
-    """End `agy` and every process it started, not only `agy`."""
-    if os.name == "nt":
-        # By absolute path: a bare name is searched for in the current directory first.
-        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
-        try:
-            ended = subprocess.run(
-                [taskkill, "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True, timeout=10, check=False,
-            ).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            ended = False
-        if not ended:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 def _reap(proc: subprocess.Popen) -> None:
@@ -374,17 +284,15 @@ def _reap(proc: subprocess.Popen) -> None:
                 pass
 
 
-class _Cancelled(Exception):
-    """Ends the worker thread of a call whose awaiting task was cancelled. Nobody reads it."""
-
-
 def _tail(text: str) -> str:
     text = text.strip()
     return text if len(text) <= _STDERR_TAIL else "..." + text[-_STDERR_TAIL:]
 
 
-class _AgyCall:
+class _AgyCall(_CliCall):
     """One `agy` call, as both engines need it: ``Request`` in, ``lm15.Response`` out."""
+
+    _slots = _SEMAPHORE
 
     def __init__(
         self, *, model: str, model_id: str, argv0: list[str], timeout_s: float, allow_api_key: bool
@@ -406,51 +314,8 @@ class _AgyCall:
             return None
         return {k: v for k, v in os.environ.items() if k.upper() not in _BILLING_ENV}
 
-    def complete(self, request: Any, cancelled: threading.Event | None = None) -> Any:
-        """``Engine.complete``: the sub-LM seat, which dspy drives from worker threads.
-        ``cancelled`` is passed only by :meth:`acomplete`, which sets it when its await ends
-        without a result. This thread is the only one that reads it, and the only one that kills
-        or collects the call's `agy`."""
-        deadline = time.monotonic() + self._timeout_s
-        if not self._acquire(deadline, cancelled):
-            raise self._timed_out()
-        try:
-            return self._run(request, deadline, cancelled)
-        finally:
-            _SEMAPHORE.release()
-
-    def _acquire(self, deadline: float, cancelled: threading.Event | None) -> bool:
-        if cancelled is None:
-            return _SEMAPHORE.acquire(timeout=self._timeout_s)
-        # Sliced, so a call cancelled while it waits for a slot gives up its place in the queue.
-        while not cancelled.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            if _SEMAPHORE.acquire(timeout=min(remaining, _CANCEL_POLL_S)):
-                return True
-        raise _Cancelled()
-
-    async def acomplete(self, request: Any) -> Any:
-        """``AsyncEngine.complete``'s body: the planner seat. The call runs on a worker thread
-        and is awaited, so the loop it was awaited on keeps turning while `agy` runs. Leaving the
-        await any way but its result kills that `agy`: a cancellation, and also `GeneratorExit`
-        from a coroutine closed while it waits. A coroutine left pending on a loop that is merely
-        closed is NOT closed in time: the interpreter joins this worker thread on exit before it
-        collects that coroutine (measured, see the class docstring)."""
-        cancelled = threading.Event()
-        try:
-            return await asyncio.to_thread(self.complete, request, cancelled)
-        except BaseException:
-            # A flag and nothing more: the worker thread reads it within `_CANCEL_POLL_S` and does
-            # the killing. A kill from here would run on the event loop's thread, which on
-            # Windows waits for `taskkill`, and it could signal a pid the worker had just
-            # collected. After an ordinary failure the call is over and nothing reads the flag.
-            cancelled.set()
-            raise
-
     def _run(self, request: Any, deadline: float, cancelled: threading.Event | None) -> Any:
-        system, prompt = _request_to_prompts(request)
+        system, prompt = _request_to_prompts(request, "AntigravityLM")
         schema = _schema_of(getattr(request.config, "response_format", None))
         workspace = _workspace()
         argv = [
@@ -519,15 +384,8 @@ class _AgyCall:
         thread that owns ``proc`` sees a cancellation within `_CANCEL_POLL_S`; the caller kills
         on whatever this raises."""
         while True:
-            if cancelled is not None and cancelled.is_set():
-                raise _Cancelled()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise self._timed_out()
             try:
-                return proc.communicate(
-                    timeout=remaining if cancelled is None else min(remaining, _CANCEL_POLL_S)
-                )
+                return proc.communicate(timeout=self._remaining(deadline, cancelled))
             except subprocess.TimeoutExpired:
                 pass
 
@@ -710,14 +568,7 @@ class AntigravityLM(dspy.LM):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("AntigravityLM needs a model id: run `agy models` to list yours")
         model = model.strip()
-        finite = isinstance(timeout_s, (int, float)) and math.isfinite(timeout_s)
-        if not finite or timeout_s <= 0:
-            # Here rather than at the first call: `None` would raise `TypeError` there, and an
-            # infinite one `OverflowError` only once both slots were busy.
-            raise ValueError(
-                "AntigravityLM timeout_s must be a finite number of seconds above 0, "
-                f"got {timeout_s!r}"
-            )
+        _validate_timeout("AntigravityLM", timeout_s)
         argv0 = _resolve_executable(executable)
         _note_constructed("AntigravityLM")
         n = kwargs.get("n")
