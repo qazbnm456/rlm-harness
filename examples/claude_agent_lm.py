@@ -7,15 +7,16 @@ allows and when it was last checked; this file is just the runnable demo. Prereq
 
   1. Log in to the Claude Code CLI with your Pro/Max account (`claude` → `/login`).
   2. `unset ANTHROPIC_API_KEY` (a leftover key would bill API credit; the adapter refuses).
-  3. `uv sync --extra subscription` (or `pip install "rlm-harness[subscription]"`), plus a Deno in
-     dspy's runtime range `>=2.0.0,<3.0.0`: `brew install deno`, or `pip install "dspy[deno]"` for
-     dspy's managed binary, whose own pin is the narrower `>=2.4.5,<3.0.0`.
-  4. `uv run --no-sync python -m examples.claude_agent_lm`
+  3. Install Deno (see examples/README.md).
+  4. `uv run --extra subscription python -m examples.claude_agent_lm`
+
+Use examples.mini_run for RLM_* configuration.
 """
 
 from __future__ import annotations
 
 import asyncio
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -41,7 +42,10 @@ async def main() -> None:
     # The config's model names are inert once LMs are injected (configure builds LMs from
     # config ONLY for seats not supplied): they label the log line and the trace.
     cfg = configure(
-        RLMConfig(main_model="claude-agent-sdk/sonnet", sub_model="claude-agent-sdk/haiku"),
+        RLMConfig(
+            main_model="claude-agent-sdk/sonnet", sub_model="claude-agent-sdk/haiku",
+            max_iterations=3, max_llm_calls=1,
+        ),
         main_lm=ClaudeAgentLM("sonnet"),
         sub_lm=ClaudeAgentLM("haiku"),
     )
@@ -52,7 +56,7 @@ async def main() -> None:
         "REPL and recursively call sub-models over it, instead of stuffing everything into "
         "one prompt."
     )
-    with TraceRecorder("./traces/claude_agent_lm.jsonl", run_id="claude-agent-001"):
+    with TraceRecorder("./traces/claude_agent_lm.jsonl", run_id=f"claude-agent-{uuid4().hex}"):
         result = await Summarize().arun(document=document)
 
     print("\n=== RESULT ===")

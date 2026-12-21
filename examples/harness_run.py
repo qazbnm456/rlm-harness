@@ -1,21 +1,23 @@
 """Example: RLM-as-Harness, intercepted sub-LM + skills tools + traced run.
 
-Wires the harness-engineering layer together end to end (illustrative; needs real
-model creds and a sandbox, so it is NOT imported by the test suite):
+This runs a research task with three additions.
 
 - a local/base model wrapped via intercept_sub_lm (validate + post-process),
 - a Skills directory whose catalog is injected into the prompt (discovery="inject") with
   read_skill for just-in-time bodies,
 - the whole run recorded to JSONL, then exported as an RL dataset.
 
-Run as a script after exporting RLM_* env vars and pointing SKILLS_DIR at a
-folder of skills.
+Configure both roles as in examples/README.md and run `uv run python -m examples.harness_run`.
+The bundled example uses examples/skills. To use your own trusted notes set SKILLS_DIR
+and set RESEARCH_TOPIC to a question those notes answer.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -56,20 +58,12 @@ class Research(RLMTask):
     instructions = _INSTRUCTIONS
 
     def __init__(self, skills_dir: str, **kw):
-        # NOTE: assembling tools here and passing `tools=` to the constructor are alternatives,
-        # not additions: an explicit `tools=` REPLACES this list (see `RLMTask.resolved_tools`).
-        # discovery="inject": the skill CATALOG (name + description) is injected into the system
-        # prompt via render_skills_manifest, so the LM sees every skill at startup with NO
-        # `list_skills` discovery round-trip; `read_skill(name)` pulls a skill's full body JIT.
-        self.tools = load_skills_as_tools(skills_dir, discovery="inject")
-        self.instructions = (
-            render_skills_manifest(
-                skills_dir,
-                header="<available_skills>: reference notes; `read_skill(name)` loads one:",
-            )
-            + "\n\n"
-            + _INSTRUCTIONS
-        )
+        manifest = render_skills_manifest(skills_dir, header="<available_skills>")
+        if not manifest:
+            raise ValueError(f"No skills in {skills_dir!r}. Set SKILLS_DIR to a folder of notes.")
+        # The prompt carries only the catalog. read_skill(name) loads the chosen note.
+        self.instructions = f"{manifest}\n</available_skills>\n\n{_INSTRUCTIONS}"
+        kw.setdefault("tools", load_skills_as_tools(skills_dir, discovery="inject"))
         super().__init__(**kw)
 
 
@@ -85,18 +79,20 @@ async def main() -> None:
     )
 
     task = Research(
-        skills_dir=os.getenv("SKILLS_DIR", "./skills"),
+        skills_dir=os.getenv("SKILLS_DIR") or str(Path(__file__).with_name("skills")),
         sub_lm=intercepted_sub,
     )
 
     trace_path = "./traces/run.jsonl"
-    with TraceRecorder(trace_path, run_id="research-001", meta={"task": "research"}):
-        note = await task.arun(topic="...the topic to research...")
+    run_id = f"research-{uuid4().hex}"
+    topic = os.getenv("RESEARCH_TOPIC") or "How should I read the end of a large staged log?"
+    with TraceRecorder(trace_path, run_id=run_id, meta={"task": "research"}):
+        note = await task.arun(topic=topic)
     print(note.model_dump_json(indent=2))
 
     # The same trace doubles as an Agentic-RL dataset source.
-    runs = group_by_run(load_events(trace_path))
-    rl_records = export_rl(runs, reward=lambda events: 1.0)
+    runs = group_by_run(load_events(trace_path, run_id=run_id))
+    rl_records = export_rl(runs)
     print(f"exported {len(rl_records)} RL step records")
 
 

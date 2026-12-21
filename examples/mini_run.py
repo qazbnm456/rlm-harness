@@ -5,14 +5,15 @@ dspy.RLM (real Deno sandbox + real model), records the trajectory, and prints
 both the validated result and a trajectory summary so we can confirm the live
 shape matches what trace.py expects.
 
-Run:  set RLM_API_KEY / RLM_MAIN_MODEL (and optionally RLM_BASE_URL/RLM_SUB_MODEL),
-      then `uv run --no-sync python -m examples.mini_run`
+Choose both roles as in examples/README.md, then run `uv run python -m examples.mini_run`.
+Community routes use the vendor login. API routes need their own credentials.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -46,8 +47,7 @@ async def main() -> None:
     cfg = configure(RLMConfig.from_env())
     print(f"main={cfg.main_model} sub={cfg.sub_model} interpreter={cfg.interpreter}")
 
-    # A single RLM attempt (max_retries defaults to 1: no whole-RLM re-run). The in-run REPL
-    # loop is bounded by max_iterations, not by max_retries.
+    # max_retries defaults to one whole RLM attempt. max_iterations bounds the loop inside it.
     task = Summarize()
 
     trace_path = "./traces/mini_run.jsonl"
@@ -56,13 +56,14 @@ async def main() -> None:
         "REPL and recursively call sub-models over it, instead of stuffing everything into "
         "one prompt."
     )
-    with TraceRecorder(trace_path, run_id="mini-001", meta={"task": "summarize"}):
+    run_id = f"mini-{uuid4().hex}"
+    with TraceRecorder(trace_path, run_id=run_id, meta={"task": "summarize"}):
         result = await task.arun(document=document)
 
     print("\n=== RESULT ===")
     print(result.model_dump_json(indent=2))
 
-    events = load_events(trace_path, run_id="mini-001")
+    events = load_events(trace_path, run_id=run_id)
     kinds: dict[str, int] = {}
     for e in events:
         kinds[e["type"]] = kinds.get(e["type"], 0) + 1

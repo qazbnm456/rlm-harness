@@ -2,7 +2,9 @@
 
 Run it directly:
 
-    echo "some long context" | python examples/harness_serve.py [workdir_base]
+    echo "some long context" | uv run python -m examples.harness_serve
+
+An optional first argument chooses the working directory base (default `harness-runs`).
 
 It prints ONE `HarnessPointer` JSON line on stdout. In production the harness's OWN venv runs this as a
 module (`python -m <your_pkg>.serve`), and an upstream rlm-harness consumer points its harness endpoint
