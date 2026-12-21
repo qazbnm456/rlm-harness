@@ -47,7 +47,8 @@ cannot see.
   Windows one and a macOS one; a local run sees neither. `run_in_subprocess`'s
   `max_memory_mb` (`RLIMIT_AS`) genuinely enforces on Linux and is refused outright by the macOS
   kernel, so its edge cases are Linux-only by nature and the relay-starvation one was found by a
-  red CI run, not by local testing or by an independent review (CHANGELOG 1.3.0). When the
+  red CI run, not by local testing or by an independent review (CHANGELOG 1.3.0). (That one is
+  history since the relay stopped needing a thread; how it was found is the lesson.) When the
   PLATFORM is what differs, widen the TEST's accepted outcomes and disclose it; don't bend the
   production behavior toward whichever host you happen to be on.
 - **`ci.yml`'s `test-windows` job is the THIRD platform, and it exists because
