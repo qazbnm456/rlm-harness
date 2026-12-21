@@ -9,18 +9,17 @@ reach the network, or persist.
 
 This is a STATELESS **inspect** runner: a fresh container per call with a read-only
 mount, so nothing persists between commands. Good for read-only investigation (grep,
-find, cat, read-only `git`). An edit-build-test loop needs a STATEFUL runner instead:
+find, cat). An edit-build-test loop needs a STATEFUL runner instead:
 keep one sandbox alive and `docker exec` into it per call (or hold an E2B / Modal /
 Daytona sandbox handle, or a SWE-ReX ``BashSession``). That fits the SAME
 ``make_command_tool(runner)`` seam with no API change: only the runner's lifecycle
 differs. Isolation stays the runner's job either way.
 
-Illustrative. Needs Docker plus real model creds and a sandbox, so it is NOT
-imported by the test suite. Run:
+Use Docker and configure the models and sandbox as in examples/README.md.
+Choose a working tree safe to share with the model. Read-only files are still readable.
 
     docker pull python:3.11-slim
-    export RLM_MAIN_MODEL=...  RLM_API_KEY=...
-    python examples/command_runner.py
+    uv run python -m examples.command_runner
 
 Harden further for genuinely untrusted code: a VM / microVM (Firecracker, or a managed
 E2B/Modal sandbox) instead of a container, for kernel-level isolation. A command
@@ -33,6 +32,7 @@ import asyncio
 import os
 import subprocess
 import time
+from uuid import uuid4
 
 from rlm_harness import RLMConfig, RLMTask, TraceRecorder, configure
 from rlm_harness.tools import CommandResult, make_command_tool
@@ -65,7 +65,9 @@ def make_docker_runner(
         started = time.monotonic()
         # Outer timeout is a backstop above the in-container one (container startup + kill grace).
         # check=False: a non-zero exit is the RESULT being reported, not an error to raise.
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout + 15, check=False)
+        proc = subprocess.run(
+            argv, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout + 15, check=False,
+        )
         return CommandResult(
             exit_code=proc.returncode,
             stdout=proc.stdout,
@@ -80,10 +82,9 @@ class Inspect(RLMTask):
     signature = "request: str -> answer: str"
     output_field = "answer"
     instructions = (
-        "You can run shell commands with run_command(cmd): it executes inside an "
-        "isolated, network-off container with the workspace mounted read-only. "
-        "run_command returns a dict: out = run_command('ls'); read out['stdout'], "
-        "out['stderr'], out['exit_code']. Investigate what you need, then answer."
+        "Use run_command(command) to inspect the read-only workspace in a network-off container. "
+        "Check the exit code before relying on stdout. If the tool returns a string, it describes "
+        "a refusal or runner error. Report any limitation that prevents answering the question."
     )
 
     def __init__(self, workdir: str, **kw):
@@ -96,7 +97,7 @@ class Inspect(RLMTask):
 async def main() -> None:
     configure(RLMConfig.from_env())
     task = Inspect(workdir=os.getcwd())
-    with TraceRecorder("./traces/command-run.jsonl", run_id="command-001"):
+    with TraceRecorder("./traces/command-run.jsonl", run_id=f"command-{uuid4().hex}"):
         answer = await task.arun(request="How many Python files are in this project?")
     print(answer)
 

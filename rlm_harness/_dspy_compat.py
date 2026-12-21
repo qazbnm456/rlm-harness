@@ -669,20 +669,17 @@ def applied_lm_budget(lm: Any) -> dict[str, Any] | None:
 
     **"Carries", not "applied", and the difference is not pedantry.** Reading ``lm.kwargs`` is
     right because dspy's own truncation check reads the same dict -- which is to say this rests on
-    the assumption that an LM's kwargs ARE what it applied. That assumption has two shipped
-    counterexamples: ``community.claude_agent_lm.ClaudeAgentLM`` and
-    ``community.antigravity_lm.AntigravityLM`` both tolerate and IGNORE a ``max_tokens=``
-    (neither the Claude Agent SDK nor the ``agy`` CLI exposes an output cap), so a cap passed to
-    either is reported here and ``completion_tokens`` can exceed it. This function cannot detect
+    the assumption that an LM's kwargs ARE what it applied. The community adapters
+    (``ClaudeAgentLM``, ``AntigravityLM``, ``CodexLM``) accept ``max_tokens=`` without applying a cap.
+    The budget reported here can therefore be lower than ``completion_tokens``. This function cannot detect
     that -- an LM exposes no attestation of what it honoured -- so the honest contract is the one stated: this is what the
     LM carries, and it equals what was applied for every LM that honours its own kwargs. A READER
     of the finished trace is better placed, with one attribution trap: ``completion_tokens`` above
     the largest of the per-role token caps falsifies the equality (it can never confirm it), but
     above ONE role's cap it proves nothing: ``budgets`` records no model name and ``usage`` is
     keyed by model, so the trace alone maps no usage entry to a role -- differing model strings do
-    not rescue that, they only make it less obvious. These two LMs
-    need no attribution at all: each is recognisable by its route's prefix on its model key
-    (``"claude-agent-sdk/"``, ``"agy/"``; see ``community.ROUTES``). See each class's docstring,
+    not rescue that, they only make it less obvious. Each community adapter is recognisable by
+    its route prefix on the model key (see ``community.ROUTES``). See each class's docstring,
     which names itself as the exception at the point a caller would pass the kwarg.
 
     **Both key names, and the found one is reported.** dspy rewrites ``max_tokens`` to
@@ -844,8 +841,7 @@ def lm_settings(lm: Any) -> dict[str, Any] | None:
     Recorded as ``rlm_setup.lm``, so a corpus sampled from one teacher at several temperatures or
     budgets says which setting produced each trace. Read from the LM rather than ``RLMConfig`` for the
     reason :func:`applied_lm_budget` gives, with the same caveat: an LM that ignores a kwarg
-    still reports it, as ``ClaudeAgentLM`` and ``AntigravityLM`` both do (neither the Claude Agent
-    SDK nor the ``agy`` CLI exposes sampling controls).
+    still reports it, as the community adapters do with sampling controls.
 
     ``kwargs`` holds only :data:`_LM_SETTING_KEYS` (and :data:`_LM_EXTRA_BODY_KEYS` under
     ``extra_body``) whose value is not ``None``, and the allowlist applies at every depth: inside an
@@ -1145,7 +1141,7 @@ def usage_since(tracker: Any, baseline: dict[str, int]) -> dict[str, list]:
     return out
 
 
-# ---- the sandbox runner: one line of dspy's runner.js, replaced ------------------------------
+# ---- the sandbox runner's error and SUBMIT encoding -----------------------------------------
 
 #: The exact text dspy's ``runner.js`` defines the error-args helper with. ``execute`` reports a
 #: failed cell by calling it, and a plain ``json.dumps`` RAISES on any argument it cannot encode
@@ -1158,6 +1154,19 @@ _RUNNER_ERROR_ARGS = (
     "    return json.dumps(sys.last_exc.args) if sys.last_exc else None\n"
 )
 
+# DSPy 3.5.1 handles unprintable objects and cycles, but the first encoder still emits
+# NaN/Infinity and turns non-JSON SUBMIT values into strings. Match just this known prefix
+# and keep the upstream fallback for ordinary exceptions.
+_RUNNER_REPR_PREFIX = (
+    "def last_exception_args():\n"
+    "    if not sys.last_exc:\n"
+    "        return None\n"
+    "    args = sys.last_exc.args\n"
+    "    # Raising here would crash the sandbox, so fall back until encoding succeeds.\n"
+    "    try:\n"
+    "        return json.dumps(args, default=repr)\n"
+)
+
 #: The replacement. Same JSON array the JS side already parses. ``allow_nan=False`` turns ``nan``
 #: into a ``ValueError`` here, where it can be answered, and a circular reference lands in the
 #: same branch.
@@ -1168,17 +1177,21 @@ _RUNNER_ERROR_ARGS = (
 #: would come back as the string ``'{1, 2}'`` and dspy would take it. So a payload that does not
 #: serialize is sent as a one-line explanation instead of a dict; dspy's RLM loop refuses any
 #: non-dict ``SUBMIT`` with a recoverable "FINAL returned str" error and the model tries again.
-_RUNNER_ERROR_ARGS_SAFE = (
+_RUNNER_STRICT_PREFIX = (
     "def last_exception_args():\n"
     "    if not sys.last_exc:\n"
     "        return None\n"
     "    args = sys.last_exc.args\n"
-    "    final = type(sys.last_exc).__name__ == '_DSPyFinalOutput'\n"
-    "    try:\n"
-    "        return json.dumps(args, default=None if final else repr, allow_nan=False)\n"
-    "    except (TypeError, ValueError) as e:\n"
-    "        if final:\n"
+    "    if type(sys.last_exc).__name__ == '_DSPyFinalOutput':\n"
+    "        try:\n"
+    "            return json.dumps(args, allow_nan=False)\n"
+    "        except (TypeError, ValueError) as e:\n"
     "            return json.dumps(['SUBMIT payload is not JSON-serializable: ' + str(e)])\n"
+    "    try:\n"
+    "        return json.dumps(args, default=repr, allow_nan=False)\n"
+)
+_RUNNER_ERROR_ARGS_SAFE = _RUNNER_STRICT_PREFIX + (
+    "    except (TypeError, ValueError):\n"
     "        return json.dumps([repr(a) for a in args])\n"
 )
 
@@ -1199,10 +1212,8 @@ def runner_path_with_safe_error_args(stock_path: str) -> str:
     """A copy of dspy's ``runner.js`` whose error-args helper cannot kill the sandbox.
 
     Returns ``stock_path`` itself whenever the copy cannot be made: the stock file is
-    unreadable, the temp directory is unwritable, or the helper is not spelled exactly as
-    ``_RUNNER_ERROR_ARGS``. The last case is the one that matters. A dspy that fixed this
-    upstream will have changed that text, and the stock runner is then the right one, so this
-    shim retires itself without anyone deleting it. ``tests/test_sandbox_real_deno.py`` asserts
+    unreadable, the temp directory is unwritable, or neither known helper matches.
+    A changed helper needs its behavior checked. ``tests/test_sandbox_real_deno.py`` asserts
     the BEHAVIOUR (a dict slice is a recoverable error) rather than that the patch applied, so a
     dspy that changed the text WITHOUT fixing it goes red there instead of silently losing the
     protection.
@@ -1231,14 +1242,18 @@ def runner_path_with_safe_error_args(stock_path: str) -> str:
             source = f.read()
     except OSError:
         return stock_path
-    if source.count(_RUNNER_ERROR_ARGS) != 1:
+    if source.count(_RUNNER_ERROR_ARGS) == 1:
+        patched = source.replace(_RUNNER_ERROR_ARGS, _RUNNER_ERROR_ARGS_SAFE)
+    elif source.count(_RUNNER_REPR_PREFIX) == 1:
+        patched = source.replace(_RUNNER_REPR_PREFIX, _RUNNER_STRICT_PREFIX)
+    else:
         log.debug("dspy runner.js no longer carries the known error-args helper; using it as is")
         return stock_path
     try:
         directory = tempfile.mkdtemp(prefix="rlm-harness-runner-")
         path = os.path.join(directory, "runner.js")
         with open(path, "w", encoding="utf-8") as f:
-            f.write(source.replace(_RUNNER_ERROR_ARGS, _RUNNER_ERROR_ARGS_SAFE))
+            f.write(patched)
     except OSError:
         log.warning("could not write a patched dspy runner.js; using the stock one")
         return stock_path
@@ -1653,13 +1668,22 @@ def format_call_messages(predictor: Any, kwargs: Mapping[str, Any]) -> list[dict
     are off so a measurement never reaches the kit's step capture, which records the call's real format.
     """
     import dspy
-    from dspy.adapters.decision import resolve_adapter
-    from dspy.adapters.utils import _get_adapter
     from dspy.clients.capabilities import planning_scope
 
     with dspy.context(callbacks=[]):
-        lm, config, signature, demos, inputs = predictor._forward_preprocess(**dict(kwargs))
-        adapter = resolve_adapter(lm, _get_adapter(), signature, predictor.fields, predictor.signature)
+        preprocess = predictor._forward_preprocess
+        inputs = dict(kwargs)
+        # 3.5.0 accepts **kwargs and returns the remaining inputs. 3.5.1 consumes a
+        # mutable dict in place and resolves the adapter itself. Never mutate the actual call.
+        params = inspect.signature(preprocess).parameters.values()
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            from dspy.adapters.decision import resolve_adapter
+            from dspy.adapters.utils import _get_adapter
+
+            lm, config, signature, demos, inputs = preprocess(**inputs)
+            adapter = resolve_adapter(lm, _get_adapter(), signature, predictor.fields, predictor.signature)
+        else:
+            adapter, lm, config, signature, demos = preprocess(inputs)
         lm_kwargs = dict(config)
         with planning_scope(lm, lm_kwargs):
             processed = adapter._call_preprocess(lm, lm_kwargs, signature, inputs)

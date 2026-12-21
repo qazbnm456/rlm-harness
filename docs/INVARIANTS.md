@@ -52,24 +52,29 @@ reason is in the rule.
   other shim in `_dspy_compat.py`. Degrades to `False` (never fast-fail, i.e. today's pre-1.2.1
   behavior) whenever `dspy.LMError` or `dspy.is_retryable_lm_error` is missing on the installed
   dspy, so a future rename fails safe rather than over-eagerly killing a retryable run.
+- **An interpreter's runner path can point into the installed dependency.** Only a copy
+  created by the harness belongs to it. Never delete the path the interpreter returns to
+  simulate a missing copy. DSPy 3.5.1 changed its exception helper, so a test that assumed
+  it always got a temporary copy removed the installed runner. Check the two uses of this
+  helper separately. Exception arguments must survive nonfinite values, while a `SUBMIT`
+  payload that cannot be encoded as JSON must be refused before a repr can turn it into data.
 - **Keep the dspy-free modules dspy-free.** `config.py`, `_retry.py`, `sandbox.py`, `tools/`,
   `trace.py`, `skills.py`, `replay.py`, `dataset.py`, `serving.py`, `harness_serve.py`,
   `_dspy_compat.py`, `metrics.py`, `rubric.py`, `_toolname.py`, `atomic.py`, `isolation.py`,
   `memory.py`, `memory_organise.py`, `memory_vectors.py`, `large_text.py`, `prompt_record.py`, `history_view.py`, `provenance.py`, `community/__init__.py` must NOT import `dspy` at module top:
   that keeps their logic testable without dspy. Only `task.py`, `runtime.py`, `sub_lm.py` (lazily), `mcp.py`,
   `container_interpreter.py`, `testing.py`, `community/claude_agent_lm.py`,
-  `community/antigravity_lm.py` and `memory_tasks.py` touch dspy: the last six live outside the
+  `community/antigravity_lm.py`, `community/codex_lm.py` and `memory_tasks.py` touch dspy. These live outside the
   dspy-free set and are lazily imported (by `__getattr__` / by `sandbox.build_interpreter`'s
   `"container"` branch / inside `testing.py`'s functions), so `sandbox.py`'s module top and
   `import rlm_harness` stay dspy-free. `community/claude_agent_lm.py` (optional
   `rlm-harness[subscription]`) additionally keeps its `claude-agent-sdk` import out of module top:
   deferred to instance construction, so `rlm_harness.ClaudeAgentLM` is gettable without the extra,
-  like `mcp_tools`. `community/antigravity_lm.py` has no extra at all, because what it needs is the
-  `agy` binary rather than a package; it looks for that only when an instance is built.
+  like `mcp_tools`. `AntigravityLM` and `CodexLM` look for their CLI binaries only at construction.
 
-  **The kit's own LMs are ENGINES.** dspy calls a custom LM only through an engine (`complete(Request) -> Response`, passed as `dspy.LM(engine=...)`) and refuses one that implements `forward()`/`aforward()` instead, on every call. `ClaudeAgentLM` and `AntigravityLM` are each a `dspy.LM` holding a sync and an async engine. Two things go with that, each with its own pin. The LM is **managed**, so dspy WOULD consult a cache for it: each `__init__` defaults `cache=False` so a subscription call touches none, because an injected LM keeps its own flag and the kit's own default could not reach it. And a **copy must keep its engine**, or `copy_lm`'s `rollout_id` variant silently loses it; `tests/test_dspy_compat.py` pins that.
+  **The kit's own LMs are ENGINES.** dspy calls a custom LM only through an engine (`complete(Request) -> Response`, passed as `dspy.LM(engine=...)`) and refuses one that implements `forward()`/`aforward()` instead, on every call. Each community adapter is a `dspy.LM` holding a sync and an async engine. Two things go with that, each with its own pin. The LM is **managed**, so dspy WOULD consult a cache for it: each `__init__` defaults `cache=False` so a subscription call touches none, because an injected LM keeps its own flag and the kit's own default could not reach it. And a **copy must keep its engine**, or `copy_lm`'s `rollout_id` variant silently loses it; `tests/test_dspy_compat.py` pins that.
 
-  The instrument is a TEST, not a habit: `tests/test_dspy_compat.py::test_an_engine_less_LM_is_refused_and_the_kits_own_LMs_are_engines` drives a `forward()`-style subclass first and demands dspy refuse it, THEN drives each of the kit's LMs. **Both DIRECTIONS, because the planner takes the async route and the sub-LM the sync one**: a version of that test that drove only `__call__` once left `aforward` free to come back on `ClaudeAgentLM` with the suite green. Without the control the second half would pass for an LM dspy could not call. `intercept_sub_lm`'s wrapper overrides `__call__` and `acall` and hands each call to its base, and the same test covers it.
+  The instrument is a TEST, not a habit: `tests/test_dspy_compat.py::test_an_engine_less_LM_is_refused_and_the_kits_own_LMs_are_engines` drives a `forward()`-style subclass first and demands dspy refuse it, THEN drives `ClaudeAgentLM` and `AntigravityLM`. `tests/test_codex_lm.py` drives the same two paths on a copy and through `RLMTask`. **Both DIRECTIONS, because the planner takes the async route and the sub-LM the sync one**: a version of that test that drove only `__call__` once left `aforward` free to come back on `ClaudeAgentLM` with the suite green. Without the control the second half would pass for an LM dspy could not call. `intercept_sub_lm`'s wrapper overrides `__call__` and `acall` and hands each call to its base, and the same test covers it.
 - **A community route's `vendor_permission` comes from a quoted vendor statement, never from a reading of one.** `rlm_harness/community/README.md` has one row per route with the vendor's own words, a link and the date they were read, and `explicit` is set only when the vendor allows this use in writing. A route whose vendor has said nothing, or whose terms read against the use, is `not-explicit` and warns once per process when built. A permission inferred from silence, or from a forum reply nobody can attribute, is how a user loses an account on the kit's word. `tests/test_community.py` checks that each row exists, links and is dated; whether the quote still holds is re-checked by hand, and the date moves with it.
 - **`ClaudeAgentLM`'s politeness ladder rests on dspy's error CLASSIFICATION, and that dependency
   is a borrowed table.** `dspy/clients/execution.py` computes
@@ -87,7 +92,22 @@ reason is in the rule.
   rung" is the promise this holds up, and it is about someone's personal usage window, not a
   performance knob.
 
-  **`n` is the second thing that became dspy's to multiply, and the first sweep missed it.** `execute` runs `count = call.n` engine calls once the request is canonical, so `n=3` is three CLI spawns. The constructor warns above 1 rather than refusing, because a caller asking for k candidates correctly gets k; the warning is for an `n` carried over from a litellm config on the belief this adapter ignores it, which is what the docstrings said. When reading this invariant for a NEW dspy behaviour, enumerate what `managed` turns on rather than checking the one knob that prompted the question: retries and `n` arrived together and only one was noticed. **Both halves hold for `AntigravityLM` too**, an engine-backed LM since its first release, and its own tests pin each of them the same way.
+  **`n` is the second thing that became dspy's to multiply, and the first sweep missed it.** `execute` runs `count = call.n` engine calls once the request is canonical, so `n=3` is three CLI spawns. The constructor warns above 1 rather than refusing, because a caller asking for k candidates correctly gets k; the warning is for an `n` carried over from a litellm config on the belief this adapter ignores it, which is what the docstrings said. When reading this invariant for a NEW dspy behaviour, enumerate what `managed` turns on rather than checking the one knob that prompted the question: retries and `n` arrived together and only one was noticed. The `AntigravityLM` and `CodexLM` suites pin both behaviours for their own engines.
+- **Check the request after the CLI has assembled it.** Empty tool lists alone missed Claude
+  account connectors and a slash-prefixed subquery expanding into a skill. Keep strict MCP
+  configuration, disabled slash commands, and the init guard for unexpected tools and servers.
+  Only the structured response helper belongs on a schema call. An SDK error after startup
+  cannot recover usage already spent. Codex CLI 0.179.0 also duplicated a nonempty base prompt
+  for one model. Keep the base empty and send the task once in developer instructions.
+  [The local CLI probes](VERIFY.md) check what leaves the CLI with no live model.
+- **`CodexLM` requires positive acknowledgement before a turn.** An older Codex app-server may
+  ignore `isolatedDynamicTools`. Only the acknowledgement on a fresh ephemeral thread with
+  `dynamicTools: []` keeps built-in tools and inherited context out. Read-only sandboxing alone
+  still offers tools. Check the local CLI's provider, ChatGPT login and `ordinaryUsageAllowed`
+  before each thread. A credit balance cannot substitute for the latter. Even explicit acceptance
+  of balance risk must leave the included-usage guard in place. The one slot spans the check and
+  the turn across both roles. It cannot reserve quota against other clients. See
+  [verification](VERIFY.md) and [the billing limits](../rlm_harness/community/README.md#codex-scope-and-costs).
 - **`AntigravityLM` gets a pure completion out of an AGENT (rules 1-4), and decides what a bad
   answer, the bill and an abandoned call do (rules 5-7). Each rule is load-bearing.** `agy` has no
   flag that removes its tools, its default prompt or the user's rules, so each call runs a custom

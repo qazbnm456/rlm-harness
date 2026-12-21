@@ -18,15 +18,15 @@ parent's Python process, memory, and model credentials with the child: nothing h
 code-execution surface (the child still enforces its own ``RLMConfig``/sandbox guard on its own REPL
 code, same as always), but it does mean a wedged or resource-hungry child shares the parent's process.
 
-Illustrative. Needs real model creds and a sandbox, so it is NOT imported by the test suite.
-(``tests/test_harness_tool.py::test_in_process_transport_wiring`` exercises the SAME composition
-offline, with a stub child instead of a real ``dspy.RLM``, so the wiring itself stays covered by CI.)
+After configuring both roles as in examples/README.md, run
+`uv run python -m examples.harness_local_run`.
 """
 
 from __future__ import annotations
 
 import asyncio
 import types
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -64,11 +64,8 @@ def make_in_process_call_endpoint(run_id_prefix: str = "child"):
     "never reach into a `_private` name" rule, and it buys nothing once the child's shape is
     already known, as it is here).
     """
-    counter = {"n": 0}
-
     def call_endpoint(long_text: str) -> HarnessPointer:
-        counter["n"] += 1
-        child_run_id = f"{run_id_prefix}-{counter['n']}"
+        child_run_id = f"{run_id_prefix}-{uuid4().hex}"
         trace_path = f"traces/{child_run_id}.jsonl"
 
         async def _run() -> HarnessPointer:
@@ -112,8 +109,14 @@ async def main() -> None:
     # A parent task would normally pass `tools=[delegate_to_sub_task]` and let the ROOT LM decide,
     # mid-REPL, whether to delegate: landing the decision in the trajectory as a `tool_call`,
     # exactly like the subprocess/HTTP transports. Called directly here for a minimal, runnable demo.
-    result = delegate_to_sub_task("... a long pre-assembled context for the child to read ...")
-    print(result)
+    result = delegate_to_sub_task(
+        "At 04:12 the release engineer rolled back the deployment. Error rates returned to "
+        "baseline at 04:15 and the incident was closed at 04:30."
+    )
+    if not result.ok:
+        raise SystemExit(f"Delegation failed ({result.cause}): {result.errors}")
+    print(result.raw)
+    print(f"Child trace: {result.child_trace}")
 
 
 if __name__ == "__main__":

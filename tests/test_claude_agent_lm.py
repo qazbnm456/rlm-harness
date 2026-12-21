@@ -74,6 +74,11 @@ def test_translate_response_format_none_and_dict_fallback():
     assert _translate_response_format({"type": "json_object"}) is None
 
 
+@pytest.mark.parametrize("text", ["/code-review this", "  /tmp/data", "\n/clear"])
+def test_a_leading_slash_is_text_even_on_a_cli_that_intercepts_unknown_commands(text):
+    assert _user_prompt([{"role": "user", "content": text}]) == f"User: {text}"
+
+
 def test_looks_rate_limited_phrase_level():
     assert _looks_rate_limited("HTTP 429: rate limit exceeded")
     assert _looks_rate_limited("usage limit reached, try later")
@@ -202,6 +207,23 @@ def test_construction_refuses_a_leftover_api_key(fake_sdk, monkeypatch):
     assert lm.model == "claude-agent-sdk/sonnet"
 
 
+@pytest.mark.parametrize("timeout", [None, True, "30", 0, -0.5, float("nan"), float("inf")])
+def test_invalid_call_deadline_is_refused_before_the_sdk_runs(fake_sdk, monkeypatch, timeout):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="timeout_s"):
+        rlm_harness.ClaudeAgentLM("sonnet", timeout_s=timeout)
+
+
+def test_a_key_loaded_after_configure_cannot_change_the_bill(sdk_returning, monkeypatch):
+    sdk_returning({})
+    subscription = rlm_harness.ClaudeAgentLM("sonnet")
+    opted_in = rlm_harness.ClaudeAgentLM("sonnet", allow_api_key=True)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "late")
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        _complete(subscription)
+    assert _complete(opted_in).message.parts[0].text == "ok"
+
+
 def test_construction_without_sdk_fails_fast(monkeypatch):
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -316,6 +338,7 @@ def sdk_returning(monkeypatch):
         class ClaudeAgentOptions:
             def __init__(self, **kwargs):
                 self.kwargs = kwargs
+                self.output_format = kwargs["output_format"]
                 captured.clear()
                 captured.update(kwargs)
 
@@ -685,10 +708,47 @@ def test_a_completion_grants_the_sdk_no_tools_and_leaks_no_settings(sdk_returnin
     _complete(rlm_harness.ClaudeAgentLM("sonnet"))
     assert sdk.captured_options["tools"] == [], "the SDK was handed a toolset"
     assert sdk.captured_options["setting_sources"] == [], "the user's settings could leak in"
-    assert sdk.captured_options["extra_args"] == {"strict-mcp-config": None}, (
-        "the claude.ai account's connectors could load into the call")
-    assert sdk.captured_options["env"] == {"CLAUDE_CODE_MAX_RETRIES": "2"}, "the CLI retry ladder moved"
+    assert sdk.captured_options["extra_args"] == {
+        "strict-mcp-config": None, "disable-slash-commands": None,
+    }
+    assert sdk.captured_options["env"] == {
+        "CLAUDE_CODE_MAX_RETRIES": "2", "ENABLE_TOOL_SEARCH": "false",
+    }
     assert sdk.captured_options["model"] == "sonnet"
+
+
+@pytest.mark.parametrize("structured,tools,servers,ok", [
+    (False, [], [], True),
+    (True, ["StructuredOutput"], [], True),
+    (False, ["StructuredOutput"], [], False),
+    (True, ["StructuredOutput", "Read"], [], False),
+    (False, [], [{"name": "private-connector"}], False),
+])
+def test_sdk_init_detects_unexpected_tools_before_later_rounds(
+    sdk_returning, monkeypatch, structured, tools, servers, ok,
+):
+    sdk = sdk_returning({})
+    reached = []
+
+    async def query(*, prompt, options):
+        try:
+            yield types.SimpleNamespace(subtype="init", data={"tools": tools, "mcp_servers": servers})
+            reached.append("answer")
+            yield sdk.ResultMessage()
+        finally:
+            reached.append("closed")
+
+    monkeypatch.setattr(sdk, "query", query)
+    lm = rlm_harness.ClaudeAgentLM("sonnet")
+    fmt = {"type": "json_schema", "name": "Example", "schema": {"type": "object"}} if structured else None
+    if ok:
+        _complete(lm, response_format=fmt)
+        assert reached == ["answer", "closed"]
+    else:
+        with pytest.raises(RuntimeError, match="unexpected tools") as error:
+            _complete(lm, response_format=fmt)
+        assert "private-connector" not in str(error.value)
+        assert reached == ["closed"]
 
 
 def test_the_system_prompt_reaches_the_sdk_and_an_absent_one_stays_absent(sdk_returning):

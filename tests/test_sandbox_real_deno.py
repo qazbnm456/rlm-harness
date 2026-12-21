@@ -115,15 +115,28 @@ def test_a_submit_that_cannot_serialize_is_refused_not_stringified(payload):
         i.shutdown()
 
 
-def test_a_deleted_runner_copy_is_rewritten_for_the_next_interpreter(interp):
-    import os
+def test_a_deleted_runner_copy_is_rewritten_for_the_next_interpreter(interp, monkeypatch):
+    from pathlib import Path
+
+    from rlm_harness import _dspy_compat
 
     first = interp()
-    path = first._get_runner_path()
-    assert path.endswith("runner.js") and os.path.isfile(path)
-    os.remove(path)
-    second = interp()
-    assert os.path.isfile(second._get_runner_path())
+    path = Path(first._get_runner_path())
+    assert path.name == "runner.js" and path.is_file()
+    # An upstream change can retire the patch. Never unlink a path supplied by the
+    # interpreter, which can then point straight into the installed DSPy distribution.
+    copied = str(path) in _dspy_compat._patched_runners.values()
+    if copied:
+        import os
+
+        isfile = os.path.isfile
+        with monkeypatch.context() as patch:
+            patch.setattr(os.path, "isfile", lambda p: p != str(path) and isfile(p))
+            second = interp()
+            assert Path(second._get_runner_path()) != path
+    else:
+        second = interp()
+    assert Path(second._get_runner_path()).is_file()
     assert second.execute("print(1)").strip() == "1"
 
 

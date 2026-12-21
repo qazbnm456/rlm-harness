@@ -12,7 +12,9 @@ Prereqs:
   2. A Deno in dspy's runtime range `>=2.0.0,<3.0.0`: `brew install deno`, or
      `pip install "dspy[deno]"` for dspy's managed binary.
   3. Pick a model id from `agy models` (the list depends on the plan) and run:
-     `AGY_MODEL=<id> uv run --no-sync python -m examples.antigravity_lm`
+     `AGY_MODEL="replace-with-your-id" uv run python -m examples.antigravity_lm`
+
+Use examples.mini_run for RLM_* configuration.
 
 `GEMINI_API_KEY` and `AGY_ADC_AUTH` can move the bill off your sign-in; the adapter removes both
 from every `agy` call's environment, so a set one does no harm here.
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -47,13 +50,15 @@ class Summarize(RLMTask):
 
 
 async def main() -> None:
-    model = os.environ.get("AGY_MODEL")
-    if not model:
-        raise SystemExit("Set AGY_MODEL to an id `agy models` lists, e.g. AGY_MODEL=<id>.")
+    model = os.environ.get("AGY_MODEL", "").strip()
+    if not model or model.startswith("agy/"):
+        raise SystemExit("Set AGY_MODEL to an ID from `agy models`, without the agy/ prefix.")
     # The `agy/` prefix is enough: configure() builds an AntigravityLM for each role that carries
     # it. Build one yourself (configure(main_lm=AntigravityLM(model, timeout_s=...))) to choose
     # its deadline or executable.
-    cfg = configure(RLMConfig(main_model=f"agy/{model}", sub_model=f"agy/{model}"))
+    cfg = configure(RLMConfig(
+        main_model=f"agy/{model}", sub_model=f"agy/{model}", max_iterations=3, max_llm_calls=1,
+    ))
     print(f"main={cfg.main_model} sub={cfg.sub_model} interpreter={cfg.interpreter}")
 
     document = (
@@ -61,7 +66,7 @@ async def main() -> None:
         "REPL and recursively call sub-models over it, instead of stuffing everything into "
         "one prompt."
     )
-    with TraceRecorder("./traces/antigravity_lm.jsonl", run_id="antigravity-001"):
+    with TraceRecorder("./traces/antigravity_lm.jsonl", run_id=f"antigravity-{uuid4().hex}"):
         result = await Summarize().arun(document=document)
 
     print("\n=== RESULT ===")

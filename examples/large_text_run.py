@@ -22,18 +22,14 @@ deliberate opening in it.
 **Deleting the staged file is the caller's job**, through `close()` or the context manager below.
 The kit does not delete it, because the same object can serve a second run.
 
-Illustrative. Needs real model creds and a sandbox, so it is NOT imported by the test suite.
-(`tests/test_large_text.py` covers the staging, the grant and its refusals offline.)
-
-Run:
-
-    export RLM_MAIN_MODEL=...  RLM_API_KEY=...
-    python examples/large_text_run.py
+Configure both roles as in examples/README.md. Use the default Pyodide sandbox and run
+`uv run python -m examples.large_text_run`.
 """
 
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 from rlm_harness import LargeText, RLMConfig, RLMTask, configure
 
@@ -45,10 +41,11 @@ NEEDLE = "the deploy was rolled back by the release engineer at 04:12 UTC"
 
 
 def build_log() -> str:
+    start = datetime(2026, 10, 21, 3, 0, tzinfo=UTC)
     body = "".join(
-        f"2026-10-21T03:{minute:02d}:{second:02d}Z INFO  worker-{minute % 7} heartbeat ok\n"
-        for minute in range(60)
-        for second in range(LINES // 60)
+        f"{start + timedelta(milliseconds=i * 50):%Y-%m-%dT%H:%M:%S.%f}Z "
+        f"INFO  worker-{i % 7} heartbeat ok\n"
+        for i in range(LINES)
     )
     return body + f"2026-10-21T04:12:00Z NOTICE {NEEDLE}\n"
 

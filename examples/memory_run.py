@@ -9,7 +9,7 @@ arc on one live run, because the pieces only mean anything together:
 - the three tools go into the task, so the model can search and read memory and write back,
 - `compute_memory_use` says what the run did with it, read, written, and read without ever
   naming again,
-- `consolidate_run` asks a model once what the finished run should leave for a later one, and
+- `consolidate_run` runs a second RLM task to decide what to keep for a later run, and
   stores as `observed` only a fact whose quote the host finds in a source it trusts,
 - `purge` takes something back out, which no tool and no model-facing path can reach.
 
@@ -32,14 +32,8 @@ the second run searches what the first one left, the consolidated items included
 is what shows the whole arc, though, because on the second run the answer is already in memory
 and a note is correctly redundant.
 
-Illustrative. Needs real model creds and a sandbox, so it is NOT imported by the test suite.
-(`tests/test_memory*.py` and `tests/test_tool_descriptions.py` cover the store, the tools and the
-model-facing passes offline, with a scripted LM instead of a real one.)
-
-Run:
-
-    export RLM_MAIN_MODEL=...  RLM_API_KEY=...
-    python examples/memory_run.py
+After configuring both roles as in examples/README.md, run
+`uv run python -m examples.memory_run`. Use a dedicated example directory for the database.
 """
 
 from __future__ import annotations
@@ -48,8 +42,8 @@ import asyncio
 import inspect
 import os
 import tempfile
-import time
 from pathlib import Path
+from uuid import uuid4
 
 from rlm_harness import (
     MemoryStore,
@@ -154,7 +148,7 @@ async def main() -> None:
 
     # A run id unique per invocation, so load_events below reads THIS run rather than every run
     # this example ever appended to the file.
-    run_id = f"memory-{int(time.time())}"
+    run_id = f"memory-{uuid4().hex}"
     trace_path = str(where / "memory_run.jsonl")
     with TraceRecorder(trace_path, run_id=run_id, meta={"task": "answer"}):
         answer = await task.arun(
@@ -175,13 +169,14 @@ async def main() -> None:
     print(f"  written:      {sorted(use.written)}")
     print(f"  unreferenced: {sorted(use.unreferenced)}")
 
-    notes = store.search(provenance="inferred", limit=10)
+    # The same store may hold earlier runs' notes. Only this run's writes belong to the demo.
+    notes = [item for key in use.written if (item := store.get(key)) is not None]
     if notes:
         _show("what the model wrote, and it could only ever be inferred", notes)
     else:
         print("\n=== the model wrote no note this run, which is its own choice to make ===")
 
-    # One call per run. `evidence` is how a run's sources reach `observed`: a fact is promoted
+    # This second task can take several model calls. A fact is promoted
     # only when its quote is found in a source the host trusts, and what gets stored is then the
     # source's own span rather than the model's paraphrase.
     report = await consolidate_run(store, events, evidence={"policy_note": POLICY_NOTE})

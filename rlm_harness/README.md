@@ -11,7 +11,7 @@ pitch, the quickstart, and installation: start at the
 | Module | Responsibility |
 |---|---|
 | `config.py` | Single source of truth; `RLMConfig.from_env()`. No dspy import. |
-| `runtime.py` | `configure()`: wires dspy + optional observability once, including auto-routing a model string by its `community.ROUTES` prefix (`claude-agent-sdk/` onto `ClaudeAgentLM`, `agy/` onto `AntigravityLM`). |
+| `runtime.py` | `configure()`: wires dspy + optional observability once, including auto-routing a model string by its `community.ROUTES` prefix (`claude-agent-sdk/` onto `ClaudeAgentLM`, `agy/` onto `AntigravityLM`, `codex/` onto `CodexLM`). |
 | `task.py` | `RLMTask` base class. |
 | `_retry.py` | Validation + retry engine (dspy-free, unit-tested). Mostly private, but `short_error` is public: head-and-tail elision for a caught exception, so a giant `AdapterParseError` (which embeds the whole raw completion) becomes one readable log line instead of thousands. |
 | `sandbox.py` | Interpreter selection + the insecure-sandbox guard. |
@@ -42,10 +42,12 @@ pitch, the quickstart, and installation: start at the
 | `community/` | Models on a vendor's consumer sign-in, and the warning that comes with them: `community/README.md` is the document to read first, `ROUTES` the prefix table `configure()` routes by. |
 | `community/claude_agent_lm.py` | `ClaudeAgentLM`: run rlm-harness on a Claude Pro/Max subscription: a `dspy.LM` over the official Claude Agent SDK. `configure()` now auto-routes a `SUBSCRIPTION_PREFIX`-carrying (`"claude-agent-sdk/"`) `main_model`/`sub_model` string onto it, no explicit `main_lm=`/`sub_lm=` wiring needed unless you're overriding it. Opt-in `rlm-harness[subscription]`; pure completions (no tools), lazily exported so `import rlm_harness` stays dspy/SDK-free. |
 | `community/antigravity_lm.py` | `AntigravityLM`: run rlm-harness on a Google Antigravity sign-in: a `dspy.LM` whose calls run the `agy` CLI. `configure()` auto-routes an `"agy/"` model string onto it through `community.ROUTES`. No extra: it needs the `agy` binary, found on PATH or at `~/.local/bin/agy`. Pure completions (no tools, none of the user's rules) through an agent it generates. Exported from `rlm_harness.community` only, outside SemVer; its terms row is in `community/README.md`. |
+| `community/codex_lm.py` | `CodexLM` runs an isolated completion over the local Codex app-server. The `codex/` route checks ChatGPT login and included usage for every call. |
 | `examples/mini_run.py` | Minimal end-to-end live run: config + a tiny `RLMTask` through a real `dspy.RLM`, with the trajectory recorded and summarised. |
 | `examples/memory_run.py` | One live run over the whole memory arc: a host seeding `observed` and `said` items, the three tools in a task, `compute_memory_use`, `consolidate_run`, and `purge`. |
 | `examples/claude_agent_lm.py` | Runnable demo of `ClaudeAgentLM`: a tiny `RLMTask` through a real `dspy.RLM` on a subscription login. |
 | `examples/antigravity_lm.py` | The same demo on `AntigravityLM`, through `configure()`'s `agy/` auto-routing. |
+| `examples/codex_lm.py` | The same typed summary and trace with both roles routed through `codex/`. See the [examples guide](../examples/README.md) for all commands. |
 
 ## RLM as Harness Engineering (sub-LM hook + tracing)
 
@@ -1412,7 +1414,7 @@ run 81. The kit never reads that history, and turning it off does not change the
 one into a replay of the failure it exists to escape. Two consumers found this independently, each
 after a "fresh attempt" completed in seconds having made no model call.
 
-**Why the per-LM flag and not `dspy.configure_cache`.** dspy consults the global store only when the LM's own `cache` flag is on (`clients/execution.py`), so switching either one off prevents the replay and the per-LM one is the narrower change. It reaches only the LMs `configure()` BUILDS. An injected `main_lm`/`sub_lm` is used verbatim, as every other injected-LM rule here says, so pass `dspy.LM(…, cache=False)` yourself if you build one. `ClaudeAgentLM` and `AntigravityLM` need nothing: each defaults `cache=False` in its own constructor, so a subscription call touches no cache. Pass `cache=True` if you want one.
+**Why the per-LM flag and not `dspy.configure_cache`.** dspy consults the global store only when the LM's own `cache` flag is on (`clients/execution.py`), so switching either one off prevents the replay and the per-LM one is the narrower change. It reaches only the LMs `configure()` BUILDS. An injected `main_lm`/`sub_lm` is used verbatim, as every other injected-LM rule here says, so pass `dspy.LM(…, cache=False)` yourself if you build one. Community adapters default to `cache=False` in their own constructors. Pass `cache=True` if you want one.
 
 **Opting back in, and the one thing to know first.** `RLM_DISABLE_HISTORY=0` restores dspy's history
 and `RLM_LM_CACHE=1` restores the cache. The history one is a PROCESS-wide dspy setting, so a
@@ -1445,12 +1447,20 @@ A turn-timeout restart replays dspy's setup executions (the session bootstrap, `
 
 ## Subscription logins: this kit's adapters, and dspy's own providers
 
-**Read [`community/README.md`](community/README.md) first.** This kit's routes below run on a vendor's consumer sign-in, work as of the dates their rows there give, and are not guaranteed to keep working: a vendor can change its terms or enforcement at any time. The same README notes that dspy's own sign-in providers, also covered below, carry the same risk.
+**Read [`community/README.md`](community/README.md) first.** This kit's routes below run on a vendor's consumer sign-in, and can stop working at any time because a vendor can change its terms or enforcement at any time. The same README notes that dspy's own sign-in providers, also covered below, carry the same risk.
 
 `ClaudeAgentLM` runs a Claude Pro/Max subscription through the official **Claude Agent SDK**, which
 spawns the `claude` CLI per call. What Anthropic says about that path, quoted with the date it was
 read, is in the community README's table ([support.claude.com, "Use the Claude Agent SDK with your
 Claude plan"][claude-plan-sdk]).
+
+The adapter supplies an empty tool list and no settings sources. It uses the CLI's
+[`--strict-mcp-config` and `--disable-slash-commands`](https://code.claude.com/docs/en/cli-reference)
+to exclude account connectors and skill expansion. A leading slash gets a `User: ` label so
+older CLIs pass the text through. With no MCP servers to search, the adapter also turns off
+[deferred tool search](https://code.claude.com/docs/en/env-vars). An SDK init message reporting
+unexpected tools or MCP servers ends the call. This cannot undo usage already incurred. The
+CLI can still add environment metadata and uses `StructuredOutput` for schema validation.
 
 One kwarg is a cost multiplier here. `n=k` asks dspy for k candidates, dspy runs one engine call
 per candidate, and each of those is a separate `claude` CLI spawn charged to your own usage window:
@@ -1479,7 +1489,7 @@ because that is where the setting lives and this kit cannot see it.
 
 **`ANTHROPIC_API_KEY` bills the key, not the subscription.** The CLI silently prefers the key when
 it is set, so a login you believed was running on your plan quietly runs on API billing instead.
-`ClaudeAgentLM` refuses to start when that variable is present, rather than warning, and
+`ClaudeAgentLM` checks the variable at construction and again before each SDK query, and
 `allow_api_key=True` is how you say you meant it.
 
 **Reading it back off a trace.** Since 1.22.0 a run records the rate-limit reports the SDK makes,
@@ -1594,6 +1604,55 @@ What it does not control:
   `applied_lm_budget` reports a `max_tokens` passed here that the call never applied. `n=k` is k
   `agy` calls, and the constructor warns above 1.
 
+### Codex (`codex/`)
+
+Read [Codex scope and costs](community/README.md#codex-scope-and-costs) first. Install the
+[official CLI](https://developers.openai.com/codex/cli/) on PATH and sign in with your personal
+ChatGPT account. Use a model your plan offers at low reasoning effort. No Python extra, API key
+or custom endpoint is required. For example, if your account offers `gpt-5.4`:
+
+```bash
+codex login  # choose ChatGPT
+export RLM_MAIN_MODEL=codex/gpt-5.4
+export RLM_SUB_MODEL=codex/gpt-5.4
+```
+
+Call `configure()` as usual. Either role can also be routed independently. To change the
+deadline or CLI path, build the LM and pass it in:
+
+```python
+from rlm_harness import configure
+from rlm_harness.community import CodexLM
+
+lm = CodexLM("gpt-5.4", timeout_s=300)  # or executable="/path/to/codex"
+configure(main_lm=lm, sub_lm=lm)
+```
+
+- **Billing.** The CLI owns authentication. Each call checks its provider and login, then asks
+  for current included usage. The route accepts personal plan IDs `go`, `plus`, `pro`,
+  `prolite` and `promax` only. The default also requires confirmation of no spendable credits.
+  Read the [credit balance warning](community/README.md#codex-scope-and-costs) before relaxing
+  that check. Calls run one at a time per process across both roles. Each candidate in `n=k`
+  makes a separate call. Keep budgets small and check usage in ChatGPT.
+- **Context.** Each candidate starts a fresh local `codex app-server` in an empty working
+  directory. It requests an ephemeral, read-only thread with no execution environment,
+  inherited instructions, MCP, built-in or dynamic tools. The adapter requires an explicit
+  [isolation acknowledgement](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/README.md#isolated-dynamic-tools-experimental)
+  before sending the user message. Codex still loads its configuration and managed hooks can
+  run. Trust the local installation and its policies. Ephemeral threads do not disable kit traces.
+- **Requests.** The planner's system text goes into `developerInstructions` with an empty
+  `baseInstructions` to avoid sending that text twice. A call without one gets
+  only “Answer the user.” History is flattened into a single text input. The JSON adapter's
+  object schema goes to `outputSchema`. RLM tools stay in the sandbox. Codex runs at standard
+  speed with low reasoning effort. `temperature`, `top_p` and `max_tokens` do not control this
+  route, even if a hand-built LM records them. A missing final answer returns an empty
+  completion for the adapter to parse. Failed or interrupted turns raise.
+- **Compatibility.** This route uses experimental fields. [Verification notes](../docs/VERIFY.md)
+  describe what was checked on CLI 0.179.0. Update the CLI if it cannot confirm isolation or
+  included usage. `timeout_s` covers queuing, checks and the turn. Cancellation of an awaited
+  call stops its local child. As with `agy`, a running synchronous sub-call has its own deadline.
+
+### DSPy's sign-in providers
 
 dspy ships its own subscription providers, and the kit needs no code for them: `configure()` takes a
 pre-built LM verbatim, so they go in through the same seam as any other.
@@ -1641,34 +1700,24 @@ because the CLI reads the Keychain itself.
 [cc-96310]: https://github.com/anthropics/claude-code/issues/96310
 [cc-37512]: https://github.com/anthropics/claude-code/issues/37512
 
-`openai-codex:` and `xai:` are capability this kit has no adapter for, and they read files rather
-than the Keychain, so they are expected to work where `claude-code:` does not. That expectation is
-NOT verified from this repo, for either of them. Settle the codex one with:
-
-```bash
-codex login   # then:
-python -c "import dspy; from dspy.clients.engines import AsyncLM15Engine, LM15Engine; \
-print(dspy.LM('openai-codex:gpt-5', engine=LM15Engine(), async_engine=AsyncLM15Engine(), cache=False)('say OK'))"
-```
-
-A failure naming a credential file means routing worked and only the login is missing. `xai:` has
-no equivalent one-liner here because its device-code flow is interactive.
+The existing `openai-codex:` provider is independent of this kit's `codex/` route. DSPy's
+vendored `lm15/auth.py` handles the credential file itself. The community route leaves login
+to the official CLI and adds the usage and isolation checks above. We have not verified live
+inference through DSPy's `openai-codex:` or `xai:` providers here.
 
 ## Timeouts: what bounds what
 
-Seven different things can end a stuck run, on three different clocks, and no single one of them
-bounds a run's wall time. This is the whole map; reach for it before adding an eighth. (The
-seventh, `AntigravityLM`'s, is `ClaudeAgentLM`'s twin for the other subscription adapter, not a
-new kind of bound.)
+These bounds run on different clocks. None alone bounds a whole run's wall time.
 
 | Knob | Env | Default | Bounds | On expiry |
 |---|---|---|---|---|
 | `RLMConfig.request_timeout_s` | `RLM_REQUEST_TIMEOUT` | unset → dspy's own 600s | **one HTTP request attempt** of an LM `configure()` builds | `LMTimeoutError`, which dspy classifies as RETRYABLE, so it is retried, not fatal |
-| `ClaudeAgentLM(timeout_s=…)` |: (constructor only) | 600s | **one whole call**, INCLUDING time queued behind the SDK's concurrency semaphore | `TimeoutError` |
-| `AntigravityLM(timeout_s=…)` |: (constructor only) | 600s | **one whole call**, INCLUDING time queued behind its concurrency cap of 2 | `TimeoutError`, after killing `agy` and every process it started (`killpg` on POSIX, `taskkill /T` on Windows) |
-| `RLMConfig.sandbox_turn_timeout_s` | `RLM_SANDBOX_TURN_TIMEOUT` | unset (disabled) | one whole `execute()` (`pyodide`/`deno`) (host-side tool and sub-LM dispatch time INCLUDED, which is why it is off by default | dspy's **recoverable** interpreter error) the model gets another turn |
+| `ClaudeAgentLM(timeout_s=…)` | constructor only | 600s | **one whole call**, INCLUDING time queued behind the SDK's concurrency semaphore | `TimeoutError` |
+| `AntigravityLM(timeout_s=…)` | constructor only | 600s | **one whole call**, INCLUDING time queued behind its concurrency cap of 2 | `TimeoutError`, after killing `agy` and every process it started (`killpg` on POSIX, `taskkill /T` on Windows) |
+| `CodexLM(timeout_s=…)` | constructor only | 600s | one call including the queue, login and allowance checks, and the turn | `TimeoutError` after stopping the local app-server |
+| `RLMConfig.sandbox_turn_timeout_s` | `RLM_SANDBOX_TURN_TIMEOUT` | unset (disabled) | one whole `execute()` (`pyodide`/`deno`) including host-side tool and sub-LM dispatch time | dspy's **recoverable** interpreter error gives the model another turn |
 | `ContainerConfig.timeout_s` | `RLM_CONTAINER_TIMEOUT` | 120s | one `execute()`'s sandbox compute (`container`; host tool time excluded) | recoverable, same as above |
-| `RLMTask(cancel_event=…)` |, | unset | anything the caller decides | `SandboxCancelled`, **never** retried, never wrapped |
+| `RLMTask(cancel_event=…)` | constructor only | unset | anything the caller decides | `SandboxCancelled`, **never** retried, never wrapped |
 | `RLMConfig.max_retries` | `RLM_MAX_RETRIES` | 1 (no retry) | the whole trajectory, in attempts not seconds | `RLMTaskError` |
 
 Three things about this table are easy to get wrong.
@@ -1682,13 +1731,12 @@ introducing a bound where none existed. A consumer whose turns legitimately run 
 UP, not leave it alone.
 
 **The 600s defaults are not the same quantity.** `request_timeout_s` bounds one HTTP request
-with retries around it; `ClaudeAgentLM`'s and `AntigravityLM`'s each bound one whole call including
-queueing, with nothing around it. Which one you get depends on the model string, and
+with retries around it; the community adapters each bound a whole call including queueing. Which one you get depends on the model string, and
 `request_timeout_s` deliberately does NOT drive a subscription route: under `llm_query_batched`'s
 thread fan-out, a value that is generous per request would make queued sub-LM calls time out from
 waiting alone. `configure()` warns when you set the knob and a role was auto-routed, naming the
 adapter it went to, and `configure(main_lm=ClaudeAgentLM(model, timeout_s=…))` (or
-`AntigravityLM(...)`) is how you choose that number.
+`AntigravityLM(...)` or `CodexLM(...)`) is how you choose that number.
 
 **A sandbox timeout and a cancel are opposite outcomes, on purpose.** The turn timeout is a
 safety net: it raises the error dspy CATCHES, so the model sees a dead turn and writes different
@@ -3106,6 +3154,8 @@ events with zero `main_step` events (`RLMTask.arun()` only records the main traj
 
 ## Configuration
 
+For a subscription or mixed setup, see [which environment variables reach each role](community/README.md#environment-variables).
+
 All via env (`RLMConfig.from_env()`): `RLM_MAIN_MODEL` (or `AI_MODEL_NAME`),
 `RLM_SUB_MODEL` (or `SUB_AI_MODEL_NAME`), `RLM_API_KEY` (or `AI_API_KEY`),
 `RLM_BASE_URL` (or `AI_BASE_URL`), `RLM_INTERPRETER`, `RLM_ADAPTER`,
@@ -3144,6 +3194,11 @@ neither on PATH nor at `~/.local/bin/agy`; it does not refuse `GEMINI_API_KEY` o
 the way `ClaudeAgentLM` refuses `ANTHROPIC_API_KEY`, because it removes both from every call's
 environment instead. Build one by hand (`main_lm=AntigravityLM(id, timeout_s=…, executable=…)`)
 to choose its deadline or its binary.
+
+**Codex auto-routing** uses `codex/<id>` for either role. See [Codex](#codex-codex)
+for installation, billing checks and the distinction from DSPy's `openai-codex:` provider.
+A missing CLI raises `FileNotFoundError` at construction. Login, subscription and isolation
+checks happen at call time.
 
 **Model names with a custom endpoint.** When `RLM_BASE_URL` is set, the model names are the **id your endpoint serves**: e.g. `qwen/qwen3-next`. One leading `openai/` is removed, so `openai/qwen/qwen3-next` still works, and a served name that itself starts with `openai/` is written with the prefix twice (`openai/openai/gpt-oss-120b`). `configure()` builds that role's LM as the dialect's prefix plus the served id, with `model_type="chat"` (Chat Completions, which a recording proxy that handles only `POST …/chat/completions` keeps working with) and `engine="lm15"`, dspy's native engine.
 

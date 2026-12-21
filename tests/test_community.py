@@ -87,6 +87,49 @@ def test_route_for_matches_by_prefix_only():
     assert route_for("sonnet") is None
 
 
+@pytest.mark.parametrize("route", ROUTES, ids=lambda route: route.prefix)
+@pytest.mark.parametrize("role", ["main", "sub"])
+def test_environment_applies_per_role_on_mixed_routes(route, role, monkeypatch, caplog):
+    """Drive from_env through configure. A subscription must never inherit the other role's
+    endpoint, credentials, sampling settings or HTTP timeout, even with a custom dialect."""
+    import importlib
+    import os
+
+    import rlm_harness.runtime as rt
+
+    built = []
+
+    def adapter(model, **kwargs):
+        built.append((model, kwargs))
+        return types.SimpleNamespace(model=route.prefix + model)
+
+    monkeypatch.setattr(importlib.import_module(route.module), route.attr, adapter)
+    for key in list(os.environ):
+        if key.startswith("RLM_"):
+            monkeypatch.delenv(key)
+    for key, value in {
+        "MAIN_MODEL": "http-role", "SUB_MODEL": "http-role",
+        "API_KEY": "placeholder-key", "BASE_URL": "https://example.invalid/v1",
+        "ENDPOINT_DIALECT": "vllm", "REQUEST_TIMEOUT": "17", "MAX_TOKENS": "512",
+        "LM_CACHE": "1", "SANDBOX_TURN_TIMEOUT": "91", "MAX_ITERATIONS": "4",
+        "MAIN_LM_KWARGS": '{"temperature": 0.2}', "SUB_LM_KWARGS": '{"temperature": 0.3}',
+    }.items():
+        monkeypatch.setenv(f"RLM_{key}", value)
+    monkeypatch.setenv(f"RLM_{role.upper()}_MODEL", route.prefix + route.example)
+    with caplog.at_level(logging.WARNING, logger="rlm_harness.runtime"):
+        cfg = rt.configure()
+    assert built == [(route.example, {})]
+    assert cfg.sandbox_turn_timeout_s == 91 and cfg.max_iterations == 4
+    http = rt.get_sub_lm() if role == "main" else dspy.settings.lm
+    assert http.model == "hosted_vllm/http-role"
+    assert http.cache is True
+    assert http.kwargs["timeout"] == 17 and http.kwargs["max_tokens"] == 512
+    assert http.kwargs["temperature"] == (0.3 if role == "main" else 0.2)
+    assert f"{role}_lm to {route.attr}" in caplog.text
+    assert f"{role}_lm_kwargs" in caplog.text
+    assert "placeholder-key" not in caplog.text
+
+
 def test_the_document_has_a_dated_row_with_a_link_for_every_route():
     text = _README.read_text(encoding="utf-8")
     for route in ROUTES:

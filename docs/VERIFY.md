@@ -124,25 +124,25 @@ cannot see.
   cannot run it** (the runner has no list, so it would skip), and `--no-verify` bypasses it. It
   guards the moment the mistake is actually made, which is local.
 - A *live* `dspy.RLM` run needs real model credentials **and** a Deno sandbox (`brew install deno`, or `pip install "dspy[deno]"`). **Two Deno bounds exist and they are not the same number; quote the one that applies.** dspy's RUNTIME gate is `MIN_DENO_VERSION = (2, 0, 0)` in `dspy/primitives/python_interpreter.py`, which raises at startup outside `>=2.0.0,<3.0.0`; the `dspy[deno]` EXTRA pins the pip-installed `deno` package at `>=2.4.5,<3.0.0` (both read off dspy 3.5.0). A Deno 2.1 therefore runs; it is only not what `pip install "dspy[deno]"` would install. This bullet once invented a delta between those two real numbers by putting an extra's pin and a runtime constant in one sentence, and the invented gate reached a consumer's upgrade advice. A version bound is worth nothing without the file it came from. Don't run a live run in CI; it costs money. `examples/` show it.
-- **An example is the first thing a user runs, and nothing in CI runs one.** `examples/` is six
-  files, no workflow touches any of them, and **1.17.0 reached PyPI before a single one had been
-  run against it**: the engine migration's only end-to-end evidence was a throwaway probe in a
-  review, which is not evidence any later change can re-check. A broken example does not fail a
-  suite, it just makes the kit look broken to someone on their first ten minutes. So at release
-  time do both halves, because they cost completely different things.
-
-  The CHEAP half costs nothing and catches the likely rot, an example naming a symbol that moved:
-  load every file in `examples/` without calling `main()` (they are all `__main__`-guarded), so an
-  import error or an `ImportError` on a renamed public name surfaces. All six load clean on 1.17.0,
-  measured. The EXPENSIVE half needs credentials and spends real money or subscription usage, so it
-  is a judgement call per release rather than a rule: run at least ONE live example whenever the
-  release touched the LM boundary, the sandbox, or the trace format. 1.17.0 is the worked case, and
-  it is also the warning: `examples/claude_agent_lm.py` on a real Pro/Max login returned a validated
-  `Summary` through a real pyodide sandbox and wrote a `trace/v2` stream with one `api_rounds`
-  event, and that run is the ONLY time the engine-backed adapter has ever spoken to the real CLI.
-  Every other check of it drives a fake `claude_agent_sdk` module whose `ClaudeAgentOptions(**kwargs)`
-  swallows any keyword, so an upstream rename stays green. `mini_run.py` is the no-subscription
-  equivalent (any model through `RLM_*` env).
+- **Exercise the examples at both levels.** CI imports every script and
+  `tests/test_examples.py` calls the entry points using scripted planner and interpreter turns,
+  real task validation, trace export, tool calls and a temporary memory store. The server example
+  runs in a subprocess. The suite requires no vendor login and simulates Docker. A release that
+  touches the LM, sandbox or trace still benefits from a manual [live example](../examples/README.md)
+  with an operator who accepts the usage. A green import alone missed this risk in 1.17.0.
+- **Inspect what each CLI puts on the wire after upgrades.** Run
+  `uv run --group dev --extra subscription python -m pytest -q tests/probe_community_cli.py`
+  with Codex on PATH, or select `-k claude` or `-k codex`. This file is intentionally outside
+  automatic collection. It creates a temporary home, local mock providers and marker instructions
+  to catch unwanted context. The receiver rejects inference after capturing the request. These
+  checks establish the CLI's outgoing payload on the tested configuration. They cannot establish
+  what a signed-in service adds, whether usage is included, or which account connectors are active.
+  For the Claude floor run `uv run --group dev --with 'claude-agent-sdk==0.1.61' python -m pytest -q tests/probe_community_cli.py -k claude`.
+  On 2026-12-21 the floor and 0.2.170 sent no tool definitions on plain calls and only
+  `StructuredOutput` on schema calls. With the original options 0.2.170 expanded a slash command
+  into a skill and could send a deferred tool placeholder on structured calls. With commands
+  disabled, 0.1.61 still answered a leading slash locally as an unknown command. This is why
+  the probe uses such an input and requires it to reach the receiver.
 - **The release notes and the tag message are human-facing documents, and they are the only ones
   that cannot be quietly corrected later.** Draft the body to a file, run the punctuation gate on
   it the way any doc is gated, and pass it with `gh release create --notes-file`. One line per
@@ -157,7 +157,11 @@ cannot see.
   is how a model's own exception killing Deno, and a turn timeout that never restarted, both
   shipped with the suite green. Run it locally on any change to `sandbox.py` or the runner shim in
   `_dspy_compat.py`, and on a dspy bump: it asserts the BEHAVIOUR, so it stays the guard after
-  upstream fixes `runner.js` and the shim stops applying.
+  upstream fixes `runner.js` and the shim stops applying. The path from `_get_runner_path()`
+  can be the installed package file. Simulate a missing copy without unlinking that path.
+  DSPy 3.5.1 exposed this when its changed helper retired the old patch. The installed helper
+  is also checked without Deno in `tests/test_dspy_compat.py`. Recheck the two affected paths
+  with `uv run --group dev --with 'dspy==3.5.1' python -m pytest -q tests/test_dspy_compat.py tests/test_history_view.py tests/test_sandbox_real_deno.py`.
 - **`tests/test_large_text_real_deno.py` is the second, and it guards a sentence rather than a
   code path.** It asserts the two premises behind the line a staged input adds to the
   instructions: that dspy's per-step assignment overwrites a model's reuse of an input's name, and
@@ -204,6 +208,21 @@ cannot see.
     prints BANANA on 1.5.0, which is why only `GEMINI_API_KEY` and `AGY_ADC_AUTH` are removed from a
     call's environment; a variable that starts failing that probe belongs in `_BILLING_ENV`. The
     module docstring of `rlm_harness/community/antigravity_lm.py` lists each probe and its control.
+  - `CodexLM` relies on the [experimental isolation handshake](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/README.md#isolated-dynamic-tools-experimental).
+    Checked on `codex-cli 0.179.0` on 2026-12-21. Recheck with
+    `codex app-server generate-json-schema --experimental --out <empty-dir>`. In `v2/`, look for
+    `isolatedDynamicTools` on both `ThreadStartParams` and `ThreadStartResponse`,
+    `ordinaryUsageAllowed` in `GetAccountRateLimitsResponse`, and `serviceTierForTurn` and
+    `outputSchema` in `TurnStartParams`. The signed-in check ran `_Session.initialize()`,
+    `check_access()` and `start()` on an empty working directory, then closed stdin before
+    `turn/start`. That verifies the login, allowance and isolation checks without model usage.
+    The CLI's [protocol](https://learn.chatgpt.com/docs/app-server) uses JSON lines over stdio.
+    On that version the Codex probe above caught `baseInstructions` appearing twice in
+    `gpt-6.3-astra` requests, once on `gpt-5.4`. With an explicit empty base and the text in
+    `developerInstructions`, both sent the text once. Plain and structured calls sent no tools,
+    no extra instructions and no premium tier. The probe checks the output schema separately.
+    The default test suite uses a fake CLI. A live check spends plan usage and stays out of CI
+    (`CODEX_MODEL=gpt-6.3-astra uv run python -m examples.codex_lm`).
   - what pyright makes of the lazy re-exports WITHOUT the `if TYPE_CHECKING:` block
     (`docs/INVARIANTS.md`, "`import rlm_harness` must not import dspy"), measured on pyright 1.1.414
     against the installed 2.0.0 wheel: every lazy name is one union of everything `__getattr__`

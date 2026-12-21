@@ -306,12 +306,11 @@ def configure(
 
     ``cfg.request_timeout_s`` is deliberately in that "never forwarded" set too, and it is the
     one whose absence is worth stating: it becomes ``dspy.LM(timeout=…)``, a bound on ONE HTTP
-    request that dspy retries around. ``ClaudeAgentLM`` has its own deadline
-    instead: end-to-end per call, INCLUDING time queued behind the SDK's concurrency semaphore,
-    so the two are not the same number and mapping one onto the other would make queued
-    sub-LM calls time out from waiting alone. An auto-routed role therefore stays on
-    ``ClaudeAgentLM``'s default; ``configure(main_lm=ClaudeAgentLM(model, timeout_s=…))`` is how
-    you choose it. Setting ``request_timeout_s`` with an auto-routed role logs a warning saying
+    request that dspy retries around. Each community adapter has its own per-call deadline
+    including time queued for a slot. Mapping the HTTP timeout onto that deadline could make
+    queued sub-LM calls time out from waiting alone. Auto-routing keeps the adapter's default.
+    To choose it, inject the adapter with ``configure(main_lm=ClaudeAgentLM(model, timeout_s=…))``
+    or the corresponding ``sub_lm=``. Setting ``request_timeout_s`` with an auto-routed role logs a warning saying
     exactly this, because a silently-ignored timeout reads as a bounded route that is not.
     """
     cfg = config or RLMConfig.from_env()

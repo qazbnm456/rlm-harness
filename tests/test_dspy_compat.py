@@ -24,6 +24,7 @@ from __future__ import annotations
 import inspect
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -388,13 +389,19 @@ def test_missing_is_retryable_helper_degrades_to_never_fast_fail(monkeypatch):
     """A future/older dspy without `is_retryable_lm_error` must not be treated as
     'everything fast-fails': that would be MORE aggressive than today's behavior with no
     classification to back it. Degrade to the pre-existing behavior: always retry."""
-    monkeypatch.delattr(dspy, "is_retryable_lm_error", raising=True)
+    # DSPy 3.5.1 resolves a deleted attribute again on lookup. Use a module substitute
+    # that genuinely lacks the attribute and keep the real error hierarchy.
+    monkeypatch.setitem(sys.modules, "dspy", SimpleNamespace(
+        LMError=dspy.LMError, ContextWindowExceededError=dspy.ContextWindowExceededError,
+    ))
     assert _dspy_compat.is_fast_fail_lm_error(dspy.LMAuthError("bad key")) is False
 
 
 def test_missing_lm_error_class_degrades_to_never_fast_fail(monkeypatch):
     """A dspy without `LMError` at all can't be classified: never fast-fail rather than guess."""
-    monkeypatch.delattr(dspy, "LMError", raising=True)
+    monkeypatch.setitem(sys.modules, "dspy", SimpleNamespace(
+        is_retryable_lm_error=dspy.is_retryable_lm_error,
+    ))
     assert _dspy_compat.is_fast_fail_lm_error(dspy.LMAuthError("bad key")) is False
 
 
@@ -989,6 +996,35 @@ def test_the_runner_patch_falls_back_to_stock_when_unreadable(tmp_path):
     _dspy_compat._remove_patched_runners()
     missing = str(tmp_path / "no-such-runner.js")
     assert _dspy_compat.runner_path_with_safe_error_args(missing) == missing
+
+
+def test_installed_runner_preserves_json_errors_and_strict_submit_without_deno():
+    """CI can check the embedded Python helper on each DSPy patch even without Deno."""
+    import json
+    from pathlib import Path
+
+    from dspy.primitives.python_interpreter import PythonInterpreter
+
+    stock = PythonInterpreter()._get_runner_path()
+    path = _dspy_compat.runner_path_with_safe_error_args(stock)
+    source = Path(path).read_text(encoding="utf-8")
+    header = "def last_exception_args():"
+    assert source.count(header) == 1
+    helper = source[source.index(header):].split("\n\n", 1)[0]
+    state = SimpleNamespace(last_exc=ValueError(float("nan")))
+    namespace = {"sys": state, "json": json}
+    exec(helper, namespace)  # noqa: S102 - the installed runner's Python helper
+    encode = namespace["last_exception_args"]
+    assert json.loads(encode()) == ["nan"]
+
+    class _DSPyFinalOutput(BaseException):
+        pass
+
+    for bad in (float("inf"), {1, 2}, b"raw"):
+        state.last_exc = _DSPyFinalOutput({"answer": bad})
+        assert "not JSON-serializable" in json.loads(encode())[0]
+    state.last_exc = _DSPyFinalOutput({"answer": "ok"})
+    assert json.loads(encode()) == [{"answer": "ok"}]
 
 
 def test_the_safe_helper_answers_where_the_stock_one_raises():

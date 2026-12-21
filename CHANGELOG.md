@@ -4,6 +4,49 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [2.6.0] - 2026-12-21
+
+The planner and subqueries can now use a local Codex CLI signed in with a personal ChatGPT subscription. Claude sends subqueries that start with a slash to the model as plain text.
+
+### Added
+
+- `codex/<id>` routes either role to `rlm_harness.community.CodexLM` via the local Codex CLI.
+  Each candidate needs a ChatGPT subscription, confirmed included usage and an isolated,
+  tool-free thread. By default the adapter also requires confirmation of no spendable credits.
+  See [scope, terms and credit risks](rlm_harness/community/README.md#codex-scope-and-costs)
+  and the [example](examples/codex_lm.py). Like other community-only routes it can be withdrawn
+  in a minor release. DSPy's `openai-codex:` provider is unchanged.
+
+- [Runnable examples](examples/README.md) include the same validated summary on each
+  subscription. Offline tests exercise every example and both roles on mixed routes.
+  [Manual CLI probes](docs/VERIFY.md) inspect the actual outgoing requests on a local receiver.
+
+### Fixed
+
+- DSPy 3.5.1 changed how the planner prepares its inputs, which broke request measurement
+  with `TokenBudget`. The compatibility layer handles both 3.5.0 and 3.5.1. It also keeps
+  nonfinite exception arguments recoverable and rejects non-JSON `SUBMIT` payloads on both
+  runners. The runner recovery test now simulates a missing copy without deleting an installed file.
+- Claude subqueries beginning with a slash could load a built-in skill or receive a local
+  command error. The adapter now sends them as text, disables slash commands and tool
+  search, stops on unexpected tools or MCP servers at SDK initialization, and checks for a
+  late-set Anthropic API key before each query. Community adapters reject invalid deadlines
+  before starting work. [Timeouts and environment settings](rlm_harness/community/README.md#environment-variables)
+  are documented per role.
+- Example traces use unique run IDs, exports only read the current run, and memory cleanup
+  leaves earlier notes alone. The research example ships a reference note and a matching topic.
+
+### Upgrading
+
+- `codex/` now selects the community route. If you used that prefix for a custom endpoint,
+  pass the LM directly to `configure(main_lm=...)` or `configure(sub_lm=...)`.
+- Review your agreement and account settings before using Codex. The adapter checks available
+  usage before each turn. It cannot reserve quota or guarantee zero charges. It never falls
+  back to an API key.
+- `RLM_REQUEST_TIMEOUT` still limits individual HTTP attempts on ordinary DSPy models.
+  To set a community route's deadline, inject its adapter with `timeout_s=`. This deadline
+  includes time spent waiting for a slot.
+
 ## [2.5.0] - 2026-12-15
 
 A trace now shows each finished iteration while the run is still going, so a watchdog or a progress display can follow a run without waiting for it to end.
