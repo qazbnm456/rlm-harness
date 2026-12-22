@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -91,6 +92,31 @@ def test_a_comma_in_the_resolved_path_is_refused_rather_than_granted(monkeypatch
     with pytest.raises(LargeTextRefused) as refused:
         LargeText("x")
     assert "comma" in str(refused.value)
+    assert not comma_dir.exists()
+
+
+@pytest.mark.parametrize("failure", ["write", "chmod"])
+def test_failed_staging_removes_even_a_partly_written_input(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    write = Path.write_text
+    chmod = os.chmod
+
+    def partial(path, text, **kwargs):
+        write(path, text[:4], **kwargs)
+        raise OSError("disk full")
+
+    def refuse(path, mode):
+        if mode == 0o400:
+            raise OSError("chmod failed")
+        chmod(path, mode)
+
+    if failure == "write":
+        monkeypatch.setattr(Path, "write_text", partial)
+    else:
+        monkeypatch.setattr(os, "chmod", refuse)
+    with pytest.raises(OSError, match="disk full" if failure == "write" else "chmod failed"):
+        LargeText("payload")
+    assert not list(tmp_path.iterdir())
 
 
 def test_repr_carries_no_payload():

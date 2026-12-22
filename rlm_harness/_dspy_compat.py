@@ -1197,15 +1197,14 @@ _RUNNER_ERROR_ARGS_SAFE = _RUNNER_STRICT_PREFIX + (
 
 #: Patched copies this process wrote, keyed by the stock path, so ``atexit`` can remove them.
 _patched_runners: dict[str, str] = {}
+_runner_lock = threading.Lock()
 
 
 def _remove_patched_runners() -> None:
-    import os
-    import shutil
-
-    for path in _patched_runners.values():
-        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-    _patched_runners.clear()
+    with _runner_lock:
+        for path in _patched_runners.values():
+            _remove_patched_runners_dir(path)
+        _patched_runners.clear()
 
 
 def runner_path_with_safe_error_args(stock_path: str) -> str:
@@ -1228,6 +1227,13 @@ def runner_path_with_safe_error_args(stock_path: str) -> str:
     so a caller mounting the whole temp directory writable would be refused where the stock
     runner was not.
     """
+    # Concurrent first calls must agree on one copy. Otherwise the second cache
+    # assignment loses the only reference the exit hook has to the first directory.
+    with _runner_lock:
+        return _patched_runner_path(stock_path)
+
+
+def _patched_runner_path(stock_path: str) -> str:
     import atexit
     import logging
     import os
@@ -1249,19 +1255,24 @@ def runner_path_with_safe_error_args(stock_path: str) -> str:
     else:
         log.debug("dspy runner.js no longer carries the known error-args helper; using it as is")
         return stock_path
+    path = None
     try:
         directory = tempfile.mkdtemp(prefix="rlm-harness-runner-")
         path = os.path.join(directory, "runner.js")
         with open(path, "w", encoding="utf-8") as f:
             f.write(patched)
-    except OSError:
+        if not _patched_runners:
+            atexit.register(_remove_patched_runners)
+        _patched_runners[stock_path] = path
+    except BaseException as exc:
+        if path is not None:
+            _remove_patched_runners_dir(path)
+        if not isinstance(exc, OSError):
+            raise
         log.warning("could not write a patched dspy runner.js; using the stock one")
         return stock_path
-    if not _patched_runners:
-        atexit.register(_remove_patched_runners)
     if cached is not None:
         _remove_patched_runners_dir(cached)
-    _patched_runners[stock_path] = path
     return path
 
 

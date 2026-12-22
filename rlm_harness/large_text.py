@@ -103,18 +103,23 @@ class LargeText:
         # created at 0700 by mkdtemp itself, so there is no isolation reason for a caller to pass a
         # directory, and no directory argument exists: that is the shape that would let a caller
         # value reach the granted path.
+        name = f"context_{secrets.token_hex(8)}.txt"
         self._dir = Path(tempfile.mkdtemp(prefix="rlm-largetext-"))
-        self._path = self._dir / f"context_{secrets.token_hex(8)}.txt"
-        resolved = str(self._path.resolve())
-        if "," in resolved:
-            shutil.rmtree(self._dir, ignore_errors=True)
-            raise LargeTextRefused(
-                f"the staged path would contain a comma ({resolved!r}), and Deno's --allow-read "
-                "parses its entries as a comma-separated list, so granting it would not grant "
-                "this one file. Point $TMPDIR at a directory whose path has no comma."
-            )
-        self._path.write_text(text, encoding="utf-8")
-        os.chmod(self._path, 0o400)
+        self._path = self._dir / name
+        try:
+            resolved = str(self._path.resolve())
+            if "," in resolved:
+                raise LargeTextRefused(
+                    f"the staged path would contain a comma ({resolved!r}), and Deno's --allow-read "
+                    "parses its entries as a comma-separated list, so granting it would not grant "
+                    "this one file. Point $TMPDIR at a directory whose path has no comma."
+                )
+            self._path.write_text(text, encoding="utf-8")
+            os.chmod(self._path, 0o400)
+        except BaseException:
+            # The caller has no object to close, even inside a with statement.
+            self.close()
+            raise
 
     @property
     def host_path(self) -> str:

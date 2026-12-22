@@ -157,6 +157,52 @@ def test_a_download_verifies_and_installs_every_file(tmp_path):
     assert not list(folder.glob("*.part"))
 
 
+def test_a_verified_model_reclaims_only_redundant_downloads(tmp_path):
+    model = _model_for(PAYLOADS)
+    folder = download_model(model, tmp_path, opener=_opener(PAYLOADS))
+    redundant = folder / "model.onnx.part"
+    redundant.write_bytes(PAYLOADS["model.onnx"][:1_500_000])
+    other = folder / "tokenizer.json.part"
+    other.write_bytes(b"another revision")
+    download_model(model, folder, opener=lambda *a, **kw: pytest.fail("unexpected download"))
+    assert not redundant.exists()
+    assert other.read_bytes() == b"another revision"
+    assert model_installed(model, folder)
+
+
+def test_a_declared_model_file_with_a_part_suffix_is_kept(tmp_path):
+    files = {"a": b"contents", "a.part": b"con"}
+    model = _model_for(files)
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    download_model(model, tmp_path, opener=lambda *a, **kw: pytest.fail("unexpected download"))
+    assert model_installed(model, tmp_path)
+
+
+def test_a_verified_model_linked_to_its_part_keeps_the_target(tmp_path):
+    data = b"contents"
+    model = _model_for({"a": data})
+    (tmp_path / "a.part").write_bytes(data)
+    try:
+        (tmp_path / "a").symlink_to("a.part")
+    except OSError:
+        pytest.skip("cannot create symlinks here")
+    download_model(model, tmp_path, opener=lambda *a, **kw: pytest.fail("unexpected download"))
+    assert (tmp_path / "a").read_bytes() == data
+
+
+def test_a_failed_install_marker_leaves_no_temp_file(tmp_path, monkeypatch):
+    import os
+
+    def fail_replace(src, dst):
+        raise OSError("marker write failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="marker write failed"):
+        download_model(TINY, tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
 def test_a_file_that_does_not_match_its_checksum_is_refused_and_removed(tmp_path):
     model = _model_for(PAYLOADS)
     bad = dict(PAYLOADS, **{"tokenizer.json": b"X" * len(PAYLOADS["tokenizer.json"])})

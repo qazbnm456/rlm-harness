@@ -330,6 +330,21 @@ def test_a_call_runs_in_a_private_workspace_holding_nothing_a_model_could_read(a
     call = agy.calls()[-1]
     assert os.path.realpath(call["cwd"]) != os.path.realpath(str(tmp_path))
     assert call["cwd_listing"] == [".agents", ".rlm-schemas"]
+    assert not os.path.exists(call["cwd"])
+
+
+def test_a_failed_spawn_leaves_no_agent_or_schema(agy, monkeypatch):
+    workdirs = []
+
+    def fail_spawn(argv, **kwargs):
+        workdirs.append(kwargs["cwd"])
+        assert os.path.isfile(argv[argv.index("--json-schema") + 1])
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_spawn)
+    with pytest.raises(OSError, match="spawn failed"):
+        _complete(agy.lm(), system="private", response_format=_HEADLINE)
+    assert workdirs and all(not os.path.exists(root) for root in workdirs)
 
 
 def test_the_system_prompt_is_the_agent_body_verbatim(agy):

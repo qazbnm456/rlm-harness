@@ -226,6 +226,29 @@ def _default_to_pointer(result: Any) -> HarnessPointer:
     )
 
 
+@contextlib.contextmanager
+def _run_directory(base: str, run_id: str):
+    """Keep successful workdirs and anything a failed run wrote for diagnosis."""
+    path = os.path.abspath(os.path.join(base, run_id))
+    try:
+        os.makedirs(path)
+    except FileExistsError:
+        if not os.path.isdir(path):
+            raise
+        created = False
+    else:
+        created = True
+    try:
+        with contextlib.chdir(path):
+            yield
+    except BaseException:
+        if created:
+            # rmdir is deliberately non-recursive. A trace can be the only record of a failure.
+            with contextlib.suppress(OSError):
+                os.rmdir(path)
+        raise
+
+
 def serve_harness(
     run: Callable[..., Any],
     to_pointer: ToPointer = _default_to_pointer,
@@ -248,6 +271,8 @@ def serve_harness(
     dotenv paths are loaded into ``os.environ`` BEFORE the run (the harness's own roles; the kit names
     none). With ``isolate_cwd`` the run executes in a fresh ``<workdir_base>/<run_id>/`` directory, so a
     harness that writes CWD-relative artifacts (``traces/`` …) never collides with the caller's tree.
+    The caller's working directory is restored afterwards. Only a new, empty directory from a
+    failed run is removed. Successful runs and any files a failed run wrote remain available.
 
     Returns ``0`` when the harness RAN (the pointer's artifact may be empty/invalid: the CALLER judges
     it via its own validator) and ``1`` when the harness FAILED TO RUN (a raise from ``run``: surfaced
@@ -265,16 +290,11 @@ def serve_harness(
     rid = run_id or f"harness-{uuid.uuid4().hex[:12]}"
 
     try:
-        if isolate_cwd:  # a fresh per-run dir, a harness that writes CWD-relative artifacts can't collide
-            workdir = os.path.abspath(os.path.join(workdir_base, rid))
-            os.makedirs(workdir, exist_ok=True)
-            os.chdir(workdir)
-        # Redirect the harness's OWN stdout to stderr so ONLY our pointer lands on stdout. Building the
-        # pointer (to_pointer) is inside the guard too: a deterministic mapping bug is surfaced as a
-        # generic failure, never a half-written stdout line.
-        with contextlib.redirect_stdout(stderr):
-            result = run(source, run_id=rid, **(run_kwargs or {}))
-        line = to_pointer(result).to_json_line()
+        with _run_directory(workdir_base, rid) if isolate_cwd else contextlib.nullcontext():
+            # Mapping may read files relative to the run directory too.
+            with contextlib.redirect_stdout(stderr):
+                result = run(source, run_id=rid, **(run_kwargs or {}))
+            line = to_pointer(result).to_json_line()
     except Exception as exc:
         # Generic reason + traceback to STDERR only; never to stdout, never the harness's identity.
         print(f"[serve_harness] harness run failed: {type(exc).__name__}: {exc}", file=stderr)
