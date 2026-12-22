@@ -998,6 +998,57 @@ def test_the_runner_patch_falls_back_to_stock_when_unreadable(tmp_path):
     assert _dspy_compat.runner_path_with_safe_error_args(missing) == missing
 
 
+def test_failed_runner_write_discards_the_partial_copy_and_can_retry(tmp_path, monkeypatch):
+    import tempfile
+    from pathlib import Path
+
+    stock = _stock_runner(tmp_path, _dspy_compat._RUNNER_ERROR_ARGS)
+
+    def fail_write(path, mode="r", **kwargs):
+        if mode == "w":
+            Path(path).write_text("partial", encoding="utf-8")
+            raise OSError("disk full")
+        return open(path, mode, **kwargs)
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with monkeypatch.context() as patch:
+        patch.setattr(_dspy_compat, "open", fail_write, raising=False)
+        assert _dspy_compat.runner_path_with_safe_error_args(stock) == stock
+    assert list(tmp_path.iterdir()) == [Path(stock)]
+    try:
+        copy = _dspy_compat.runner_path_with_safe_error_args(stock)
+        assert copy != stock and Path(copy).is_file()
+        assert _dspy_compat.runner_path_with_safe_error_args(stock) == copy
+    finally:
+        _dspy_compat._remove_patched_runners()
+    assert list(tmp_path.iterdir()) == [Path(stock)]
+
+
+def test_concurrent_first_calls_share_one_runner_directory(tmp_path, monkeypatch):
+    import tempfile
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    stock = _stock_runner(tmp_path, _dspy_compat._RUNNER_ERROR_ARGS)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    start = threading.Barrier(4, timeout=5)
+
+    def get_path():
+        start.wait()
+        return _dspy_compat.runner_path_with_safe_error_args(stock)
+
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            futures = [pool.submit(get_path) for _ in range(4)]
+            paths = {job.result() for job in futures}
+        assert len(paths) == 1 and stock not in paths
+        assert len(list(tmp_path.glob("rlm-harness-runner-*"))) == 1
+    finally:
+        _dspy_compat._remove_patched_runners()
+    assert list(tmp_path.iterdir()) == [Path(stock)]
+
+
 def test_installed_runner_preserves_json_errors_and_strict_submit_without_deno():
     """CI can check the embedded Python helper on each DSPy patch even without Deno."""
     import json

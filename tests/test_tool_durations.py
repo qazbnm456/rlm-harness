@@ -137,8 +137,6 @@ def test_model_as_tool_records_its_duration(tmp_path):
 import asyncio
 import inspect
 import json
-import pathlib
-import tempfile
 
 from pydantic import BaseModel
 
@@ -352,13 +350,10 @@ def test_a_nested_unwrapped_tool_is_not_charged_the_outer_clock(tmp_path):
 
     That is WORSE than the `None` it replaced -- `None` is an honest unknown, this was a confident
     wrong answer -- so a name mismatch fills nothing and fails back to the unknown."""
-    import tempfile
-
     from rlm_harness.tools import make_read_file_tool
 
-    d = tempfile.mkdtemp()
-    (pathlib.Path(d) / "a.py").write_text("x = 1\n")
-    inner = make_read_file_tool(d)
+    (tmp_path / "a.py").write_text("x = 1\n")
+    inner = make_read_file_tool(str(tmp_path))
 
     def composite(n: int = 1) -> str:
         import time as _t
@@ -484,7 +479,7 @@ def test_shapes_functools_wraps_cannot_carry_are_passed_through():
     assert _ensure_tool_timing(part) is part
 
 
-def test_a_bound_method_is_timed():
+def test_a_bound_method_is_timed(tmp_path):
     """`inspect.ismethod` is in the allowlist on purpose -- a consumer may hand over `self.tool`."""
     class Holder:
         def probe(self, n: int = 1) -> str:
@@ -496,7 +491,7 @@ def test_a_bound_method_is_timed():
     h = Holder()
     wrapped = _ensure_tool_timing(h.probe)
     assert wrapped is not h.probe
-    p = pathlib.Path(tempfile.mkdtemp()) / "t.jsonl"
+    p = tmp_path / "t.jsonl"
     with TraceRecorder(str(p), run_id="r"):
         wrapped()
     payload = next(json.loads(x)["payload"] for x in p.read_text().splitlines()

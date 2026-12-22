@@ -59,6 +59,9 @@ jobs:
         with:
           name: dist
           path: dist/
+          # Keep the build available throughout the workflow, including the PyPI approval wait.
+          # https://docs.github.com/en/actions/reference/limits
+          retention-days: 35
 
   publish:
     needs: build

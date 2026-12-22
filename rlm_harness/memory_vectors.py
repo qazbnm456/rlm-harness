@@ -54,6 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from .atomic import atomic_write_text
 from .memory import _UNSPACED, MemoryStore, MemoryUnavailable, _erase_vectors, _rowid, vectors_path
 
 logger = logging.getLogger(__name__)
@@ -209,7 +210,8 @@ def download_model(
     SHA-256 before it is moved into place; one that does not match is deleted and ``ValueError`` is
     raised, so nothing unverified is ever installed. A file already in place is kept only when it
     still matches its size and SHA-256, and a server that sends more than the published size is cut
-    off and refused.
+    off and refused. A verified file supersedes a leftover partial download only when its bytes
+    match. Use a dedicated folder per model revision and one writer at a time.
     ``on_progress(done_bytes, total_bytes)`` is called after every chunk, and ``should_stop`` before
     every chunk (raising :class:`DownloadStopped`, with the partial file kept for a resume).
     ``opener`` defaults to ``urllib.request.urlopen``. Only ``https`` addresses are fetched.
@@ -224,10 +226,12 @@ def download_model(
         if Path(name).name != name or name in ("", ".", "..", "verified.json"):
             raise ValueError(f"{name!r} is not a plain file name")
         final = folder / name
+        part = folder / f"{name}.part"
         if final.is_file() and final.stat().st_size == spec.size and _sha256(final) == spec.sha256:
+            if not any(part.name.casefold() == key.casefold() for key in model.files):
+                _discard_redundant_part(part, final)
             done += spec.size
             continue
-        part = folder / f"{name}.part"
         have = part.stat().st_size if part.exists() else 0
         if have > spec.size:
             part.unlink()
@@ -241,10 +245,23 @@ def download_model(
             raise ValueError(f"{name} did not match its published size and checksum; nothing was installed")
         os.replace(part, final)
         done += spec.size
-    marker = folder / "verified.json.tmp"
-    marker.write_text(json.dumps({"name": model.name, "revision": model.revision}), "utf-8")
-    os.replace(marker, folder / "verified.json")
+    marker = json.dumps({"name": model.name, "revision": model.revision})
+    atomic_write_text(str(folder / "verified.json"), marker)
     return folder
+
+
+def _discard_redundant_part(part: Path, final: Path) -> None:
+    """A different prefix can belong to a resumable download of another revision."""
+    try:
+        if final.is_symlink() or part.is_symlink() or not part.is_file():
+            return
+        with part.open("rb") as pending, final.open("rb") as installed:
+            while block := pending.read(1 << 20):
+                if installed.read(len(block)) != block:
+                    return
+        part.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not clean up %s (%s)", part, exc)
 
 
 def _sha256(path: Path) -> str:

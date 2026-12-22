@@ -1085,7 +1085,7 @@ def test_task_composes_bind_OUTSIDE_intercept(tmp_path):
     assert len(subs) == 1, "the sub_lm `task.py` composed recorded nothing from a raw thread"
 
 
-def test_recording_survives_a_call_from_a_RAW_thread():
+def test_recording_survives_a_call_from_a_RAW_thread(tmp_path):
     """Bind must stay OUTERMOST: it establishes `recorder_scope`, and the interceptor reads
     `current_recorder()` at call time. Reversed, the interceptor sees None and SILENTLY skips the
     record: no error, no event.
@@ -1093,15 +1093,12 @@ def test_recording_survives_a_call_from_a_RAW_thread():
     A raw thread is required to see this. dspy's `llm_query_batched` dispatches via
     `contextvars.copy_context().run(...)`, so a test written against dspy's own path would pass in
     BOTH composition orders and pin nothing."""
-    import tempfile
-    from pathlib import Path
-
     from dspy.utils.dummies import DummyLM
 
     from rlm_harness.sub_lm import _ensure_sub_call_recording, bind_recorder_to_sub_lm
     from rlm_harness.trace import EVENT_SUB_CALL, TraceRecorder, load_events
 
-    path = str(Path(tempfile.mkdtemp()) / "t.jsonl")
+    path = str(tmp_path / "t.jsonl")
     with TraceRecorder(path, run_id="r") as rec:
         composed = bind_recorder_to_sub_lm(
             _ensure_sub_call_recording(DummyLM([{"answer": "a"}] * 4)), rec

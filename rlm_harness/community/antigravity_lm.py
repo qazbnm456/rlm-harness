@@ -43,7 +43,7 @@ described with each claim so the next version can be checked the same way.
   131,072 bytes (`E2BIG`, measured at 131,073), and an RLM planner prompt can exceed that. A
   144,610-byte prompt sent as a stream-json user event arrived whole: the model answered with a
   word stated only on its last line. That was measured with stdin as a pipe. Stdin is now a
-  `tempfile.TemporaryFile` holding the same event (`_AgyCall._run` says why), and on `agy` 1.5.9
+  `tempfile.TemporaryFile` holding the same event (`_AgyCall._run_in` says why), and on `agy` 1.5.9
   on 2026-11-15 a 147,449-byte prompt sent that way was answered the same. So every call writes
   its prompt to disk while it runs: the file is created in `tempfile.gettempdir()` (`TMPDIR`,
   `TEMP` or `TMP` when set) with the same rules as `mkstemp()`, and is deleted when the call ends.
@@ -100,7 +100,6 @@ install script puts it (`TARGET_DIR="$HOME/.local/bin"`; settle with
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import logging
@@ -179,30 +178,14 @@ def _resolve_executable(executable: str | os.PathLike[str] | None) -> list[str]:
 
 
 class _Workspace:
-    """The private directory every call runs in: the generated agents, the schemas, nothing else.
+    """One call's private working directory, holding its agent and optional schema."""
 
-    One per process, created on first use and removed at exit. It is the call's working
-    directory, so it is also `agy`'s workspace, and it holds no file a model could be shown.
-    Agent and schema files are CONTENT-ADDRESSED: two calls that need the same system prompt
-    share one file, and concurrent writers of the same name write the same bytes.
-    """
-
-    def __init__(self) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix="rlm-agy-"))
+    def __init__(self, root: Path) -> None:
+        self.root = root
         self._agents = self.root / ".agents" / "agents"
         self._agents.mkdir(parents=True)
         self._schemas = self.root / ".rlm-schemas"
         self._schemas.mkdir()
-        self._lock = threading.Lock()
-        atexit.register(shutil.rmtree, self.root, True)
-
-    def _write_once(self, path: Path, text: str) -> None:
-        with self._lock:
-            if path.exists():
-                return
-            staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
-            staging.write_text(text, encoding="utf-8")
-            os.replace(staging, path)
 
     def agent(self, system: str | None, *, structured: bool) -> str:
         """The name of an agent whose system prompt is exactly ``system`` (empty for ``None``).
@@ -220,8 +203,7 @@ class _Workspace:
         body = system or ""
         digest = hashlib.sha256(f"{tools}\0{body}".encode()).hexdigest()[:24]
         name = f"rlm-{digest}"
-        self._write_once(
-            self._agents / f"{name}.md",
+        (self._agents / f"{name}.md").write_text(
             "---\n"
             f"name: {name}\n"
             "description: Plain completion.\n"
@@ -229,6 +211,7 @@ class _Workspace:
             f"tools: {tools}\n"
             "---\n"
             f"{body}",
+            encoding="utf-8",
         )
         return name
 
@@ -237,22 +220,8 @@ class _Workspace:
         schema is never subject to argv's length limit or to a shell's reading of it."""
         text = json.dumps(schema, sort_keys=True)
         path = self._schemas / f"{hashlib.sha256(text.encode()).hexdigest()[:24]}.json"
-        self._write_once(path, text)
+        path.write_text(text, encoding="utf-8")
         return path
-
-
-_WORKSPACE: _Workspace | None = None
-_WORKSPACE_LOCK = threading.Lock()
-
-
-def _workspace() -> _Workspace:
-    # Module-level for the same reason as `claude_agent_lm._bridge`: `copy_lm` makes a SHALLOW
-    # copy, so state held on an instance would be shared by reference with no owner.
-    global _WORKSPACE
-    with _WORKSPACE_LOCK:
-        if _WORKSPACE is None or not _WORKSPACE.root.is_dir():
-            _WORKSPACE = _Workspace()
-        return _WORKSPACE
 
 
 def _token_count(usage: dict[str, Any], key: str) -> int:
@@ -315,9 +284,16 @@ class _AgyCall(_CliCall):
         return {k: v for k, v in os.environ.items() if k.upper() not in _BILLING_ENV}
 
     def _run(self, request: Any, deadline: float, cancelled: threading.Event | None) -> Any:
+        # Keep the directory until the worker has collected the process, including
+        # on cancellation. A long-lived worker need not retain previous prompts.
+        with tempfile.TemporaryDirectory(prefix="rlm-agy-", ignore_cleanup_errors=True) as root:
+            return self._run_in(_Workspace(Path(root)), request, deadline, cancelled)
+
+    def _run_in(
+        self, workspace: _Workspace, request: Any, deadline: float, cancelled: threading.Event | None
+    ) -> Any:
         system, prompt = _request_to_prompts(request, "AntigravityLM")
         schema = _schema_of(getattr(request.config, "response_format", None))
-        workspace = _workspace()
         argv = [
             *self._argv0,
             "--input-format", "stream-json",

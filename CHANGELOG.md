@@ -4,6 +4,21 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
+## [Unreleased]
+
+### Fixed
+
+- Failed `LargeText` staging now cleans up partial input even when construction fails before
+  the caller can close the object. Concurrent sandbox starts share one patched runner, and a
+  failed write discards the incomplete copy.
+- `AntigravityLM` removes its generated agent and schema after each call. The CLI's own
+  conversation history is unchanged.
+- `serve_harness` restores the caller's working directory after isolated runs. A failed run
+  leaves its files available for diagnosis and releases its newly created directory if empty.
+- `download_model` cleans up redundant partial downloads after verifying the installed file.
+  Interrupted downloads can still resume. A failed installation marker write cleans up its
+  temporary file.
+
 ## [2.6.0] - 2026-12-21
 
 The planner and subqueries can now use a local Codex CLI signed in with a personal ChatGPT subscription. Claude sends subqueries that start with a slash to the model as plain text.

@@ -768,6 +768,8 @@ value, reach the path the sandbox is granted.
 not, because the same object can serve a second run. The file is created read-only and the delete
 clears that bit first, which matters on Windows, where a read-only file cannot be unlinked and the
 removal would otherwise be skipped in silence.
+If staging fails before you receive the object, the constructor attempts to remove the private
+directory and any partial input before raising the original error.
 
 **Where this has run.** The staging, the type-only discovery and every refusal are tested offline on
 every platform CI covers. The MOUNT needs Deno: it was exercised by hand on macOS, and by a
@@ -1167,6 +1169,9 @@ suggest_topics(memory, vectors=vectors)
   only when you call it, fetches only `https` addresses, resumes a partial file, keeps a file
   already in place only if it still matches, and deletes a file that does not match its size and
   checksum instead of installing it. On a CPU it embeds an item in roughly 70 to 100 milliseconds.
+- **Interrupted downloads.** Use a separate folder per revision with one writer at a time.
+  If the installed file verifies, `download_model` removes a leftover `.part` whose bytes match
+  the start of that file. A stopped download without a verified copy remains available to resume.
 - **What is embedded.** An item's current title, its summary and the first 1,500 characters of
   its text. `sync` embeds, newest first and at most `limit` (clamped to 500) per call, the live
   items with no vector or whose text or model changed since theirs was made, and drops the
@@ -1580,7 +1585,7 @@ without a structured object, comes back as an empty completion with a warning na
 conversation. On the planner seat the adapter's parse then fails and the task retries it within
 `max_retries`, as it would for any LM; on the sub-LM seat the code receives `""`.
 
-**What it writes to disk.** Each call writes its prompt to a temporary file, because `agy` reads it from stdin as a file (the module docstring says why). The file is a `tempfile.TemporaryFile`: Python creates it in `tempfile.gettempdir()`, the first of `TMPDIR`, `TEMP` and `TMP` that is set and writable, or the platform's temporary directory, with the same rules as `mkstemp()`, and deletes it when the call ends. Under Unix (Linux and macOS) it has no name in that directory once it is created; on Windows it has one while the call runs. Set `TMPDIR` at startup to move it, rather than assigning `tempfile.tempdir` mid-run, for the reason the `LargeText` section gives. The generated agent files sit in the adapter's own private directory, and `agy` keeps its own copy of every call, as the next list says.
+**What it writes to disk.** Each call writes its prompt to a temporary file, because `agy` reads it from stdin as a file (the module docstring says why). The file is a `tempfile.TemporaryFile`: Python creates it in `tempfile.gettempdir()`, the first of `TMPDIR`, `TEMP` and `TMP` that is set and writable, or the platform's temporary directory, with the same rules as `mkstemp()`, and deletes it when the call ends. Under Unix (Linux and macOS) it has no name in that directory once it is created; on Windows it has one while the call runs. Set `TMPDIR` at startup to move it, rather than assigning `tempfile.tempdir` mid-run, for the reason the `LargeText` section gives. The adapter removes its private directory, including the generated agent and optional schema, after each call. The CLI keeps its own copy of every call, as the next list explains.
 
 What it does not control:
 
@@ -2100,6 +2105,9 @@ RL export together. Six steps:
      it, and the default is RELATIVE: a child inherits the PARENT's working directory, so its run
      folders materialise inside the caller's project. Document an absolute path in your serve module
      (`python -m <pkg>.serve /var/tmp/<pkg>-harness-runs`), and have callers ignore `harness-runs/`.
+     After an isolated run, `serve_harness` restores the caller's working directory. It removes
+     a directory only if it created it, the run or pointer mapping failed and the directory
+     is empty. The host decides when to retire successful runs and recorded traces.
    - **Your `run` must match the contract's shape, or adapt to it in `serve.py`.** `serve_harness`
      calls `run(source: str, run_id=…)`. A harness whose entry takes a domain object (a resolved lead,
      a parsed spec) or derives its own id needs a small adapter there: resolve the caller's text into

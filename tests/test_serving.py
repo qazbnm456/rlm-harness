@@ -6,6 +6,7 @@ import io
 import json
 import os
 import types
+from pathlib import Path
 
 import pytest
 
@@ -15,8 +16,7 @@ from rlm_harness.serving import _default_to_pointer, bundle_artifact, parse_arti
 
 @pytest.fixture(autouse=True)
 def _restore_cwd():
-    # serve_harness chdir's into its isolated workdir (fine in the real -m subprocess, which then exits);
-    # in-process tests must restore the CWD so they don't leak into each other.
+    # A regression in restoration must not change where subsequent tests run.
     cwd = os.getcwd()
     try:
         yield
@@ -74,6 +74,31 @@ def test_serve_defaults_a_uuid_run_id(tmp_path):
     serve_harness(run, stdin=io.StringIO("x"), stdout=io.StringIO(), stderr=io.StringIO(),
                   workdir_base=str(tmp_path))
     assert got["run_id"].startswith("harness-") and len(got["run_id"]) > 8
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("kind", ["empty", "existing", "trace"])
+def test_serve_removes_only_its_own_empty_failed_runs(tmp_path, kind, fail):
+    original = Path.cwd()
+    folder = tmp_path / "child"
+    if kind == "existing":
+        folder.mkdir()
+
+    def run(source, *, run_id):
+        assert Path.cwd() == folder.resolve()
+        if kind == "trace":
+            Path("trace.jsonl").write_text("record", encoding="utf-8")
+        if fail:
+            raise RuntimeError("failed")
+        return HarnessPointer(artifact="answer")
+
+    stdin, stdout, stderr = _streams()
+    assert serve_harness(run, run_id="child", workdir_base=str(tmp_path),
+                         stdin=stdin, stdout=stdout, stderr=stderr) == int(fail)
+    assert Path.cwd() == original
+    assert folder.exists() == (not fail or kind != "empty")
+    if kind == "trace":
+        assert (folder / "trace.jsonl").read_text(encoding="utf-8") == "record"
 
 
 # ---- exit-code split: infra failure vs a ran-but-empty artifact ------------
