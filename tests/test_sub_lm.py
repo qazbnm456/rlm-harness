@@ -292,7 +292,7 @@ def test_auto_wrap_never_raises_and_degrades_to_the_bare_lm():
         assert _ensure_sub_call_recording(hostile) is hostile        # returned bare, no exception
 
 
-def test_the_auto_payload_matches_an_explicit_no_argument_wrap():
+def test_the_auto_payload_matches_an_explicit_no_argument_wrap(tmp_path):
     """"No second payload shape" is the property that made auto-wrapping worth doing; pin it.
     Holds against an explicit wrap with NO `name=`, which is what the kit calls."""
     from rlm_harness.sub_lm import _ensure_sub_call_recording
@@ -302,12 +302,8 @@ def test_the_auto_payload_matches_an_explicit_no_argument_wrap():
             make(FakeLM(["answer"]))(prompt="q")
         return [e["payload"] for e in load_events(tmp) if e["type"] == EVENT_SUB_CALL]
 
-    import tempfile
-    from pathlib import Path
-
-    d = Path(tempfile.mkdtemp())
-    auto = emit(_ensure_sub_call_recording, str(d / "a.jsonl"))
-    explicit = emit(intercept_sub_lm, str(d / "e.jsonl"))
+    auto = emit(_ensure_sub_call_recording, str(tmp_path / "a.jsonl"))
+    explicit = emit(intercept_sub_lm, str(tmp_path / "e.jsonl"))
     assert auto == explicit and len(auto) == 1
 
     # ...and the same holds one layer out, in the record a trainer actually consumes. This is the
@@ -319,8 +315,8 @@ def test_the_auto_payload_matches_an_explicit_no_argument_wrap():
     def actions(path):
         return [r for r in export_actions(group_by_run(load_events(path))) if r["kind"] == "sub"]
 
-    assert actions(str(d / "a.jsonl")) == actions(str(d / "e.jsonl"))
-    assert len(actions(str(d / "a.jsonl"))) == 1
+    assert actions(str(tmp_path / "a.jsonl")) == actions(str(tmp_path / "e.jsonl"))
+    assert len(actions(str(tmp_path / "a.jsonl"))) == 1
 
 
 def test_the_wrappers_copy_updates_the_object_that_MAKES_the_request():
