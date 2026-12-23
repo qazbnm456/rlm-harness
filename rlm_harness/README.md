@@ -1031,7 +1031,9 @@ memory.labels("m12")   # MemoryLabels(title=..., summary=..., tags=(...), entiti
   model), and returns a dict, so a consumer that isolates model calls passes
   `run=subprocess_step_runner(timeout_s=300)`, which runs each step in a fresh process through
   `run_in_subprocess`, configured with this process's `RLMConfig`. Cancelling the pass does not stop
-  a child already running (it runs until done or `timeout_s`), and a long item's steps run in the
+  a child already running, and on POSIX neither does one Ctrl-C at the terminal, since the child
+  has its own session (it runs until done or `timeout_s`, or until more of them end the program,
+  which ends the child), and a long item's steps run in the
   child, so they do not reach a `recorder_for` trace. A short item's one `Predict` call is never
   recorded, in-process or not, so its run holds only `run_start` and `run_end`.
   `recorder_for(item_id)` gives each item its own trace run, and the labels it writes carry that
@@ -1828,12 +1830,31 @@ it in a SEPARATE OS PROCESS.
   carries its own bounded timeout, independent of the process-level timeout below, as a backstop
   against an out-of-band kill (e.g. the host OOM-killing the child) that bypasses this
   primitive's own signal-based escalation entirely.
-- **`timeout_s`** (default `None` = no limit): on expiry, `process.terminate()` (SIGTERM), then a
-  `grace_period_s` (default `5.0`) wait, then `process.kill()` (SIGKILL) if still alive, followed
-  by a final reap so no zombie is left. Raises `TimeoutError`. SIGTERM does NOT reliably let the
-  child's `finally`/`atexit` code run: that's only true if the child itself installs a
-  `signal.signal(SIGTERM, ...)` handler; with none (the default), the OS's default disposition
-  terminates it immediately.
+- **`timeout_s`** (default `None` = no limit): on expiry the child gets SIGTERM, then
+  `grace_period_s` (default `5.0`) to act on it, then SIGKILL, followed by a final reap so no
+  zombie of the child is left. Raises `TimeoutError`.
+- **On POSIX a timeout ends what the child started, not only the child.** The child makes its own
+  session before `factory()` runs, and both signals go to its process group, so the Deno sandbox of
+  an RLM run ends with the child instead of running on with nothing to stop it. (A `factory()` that
+  calls `os.setsid()` or `os.setpgrp()` itself now gets `PermissionError`: the child is already a
+  session leader.) SIGTERM reaches `factory()` as `SystemExit` in the child's main thread, so its
+  `except`/`finally` code and `atexit` handlers run inside the grace period: that is what ends a
+  process outside the group (one started in its own session, as `AntigravityLM` starts `agy`). Only
+  the first SIGTERM is raised: a second ends the child where it stands, unless its caller is gone.
+  What it does not cover is in the docstring, and three of those are worth knowing before relying on
+  it. A call waiting on a worker thread in the child is not interrupted, so a process outside the
+  group that it was waiting on is left running. The terminal's Ctrl-C no longer reaches the child: a
+  call on the main thread still ends its child when the interrupt is raised in it, and a call on any
+  other thread runs until `factory()` finishes, `timeout_s` passes, or more interrupts end the
+  program. And on Windows none of this applies: a timeout there ends the child alone, as before.
+- **On POSIX the child does not outlive its caller.** The caller is what enforces `timeout_s`, and
+  the child's own session keeps it out of reach of what used to end the two together: a signal to
+  the caller's process group, which is what Ctrl-C, a hangup, `timeout(1)` and a supervisor stopping
+  a job send. So a thread in the child watches for the caller's death, however it came, and then
+  sends the child's group SIGTERM, and SIGKILL once a `factory()` that was still running has ended
+  or the grace period has passed. That thread counts toward `max_memory_mb`: 8 MB under a tight cap
+  and 72 MB under a roomy one, measured on Linux with glibc, so a cap needs that much more room than
+  it did. The docstring has the detail.
 - **`max_memory_mb`/`cpu_time_limit_s`** (default `None` = no cap): opt-in, POSIX-only,
   best-effort resource caps applied inside the child via `resource.setrlimit` before `factory()`
   runs: silent no-ops on a platform without `resource` (Windows). `cpu_time_limit_s`

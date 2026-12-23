@@ -150,6 +150,80 @@ reason is in the rule.
   What it does not control is said in its docstring and the guide rather than worked around:
   every call is saved as an Antigravity conversation (about 400 KB each, prompt included), and
   the adapter does not delete another program's private state.
+- **A timed-out `run_in_subprocess` ends what the child started, and the child's own session,
+  which is what makes that possible, has to be paid for three times.** A consumer ran every
+  request through it with a timeout, and each timeout inside a sandbox cell that did not end
+  left a Deno on a whole CPU with nothing to stop it: only the child was signalled, and the
+  grace period did nothing for anyone, because Python's default for SIGTERM ends a process where
+  it stands. On POSIX:
+  1. **The child calls `os.setsid()` before `factory()` runs, and both signals go to its process
+     GROUP**, the SIGKILL even when the child has already left on the SIGTERM, because a process
+     it started may not have.
+  2. **SIGTERM is raised in `factory()` as `SystemExit`.** A process in a session of its own
+     (`agy`, by rule 7 above) is outside that group, and only its owner's `except` ends it. Once
+     the signal has arrived the child relays nothing: relayed, a `kill` of the child from
+     anywhere would raise `SystemExit` in the caller's process.
+  3. **The grace period waits on the child's sentinel, never `join()`.** `join()` collects the
+     child, a collected pid can be given to another process, and the SIGKILL goes to the group
+     of that number.
+
+  The session takes the child out of the caller's process group, and each thing that group gave
+  it for free is now a line of code. That was found by review, after the three rules above
+  passed every test written for them:
+  4. **An exception in the waiting thread stops the child.** The terminal's Ctrl-C no longer
+     reaches the child, and without this the interrupt left it running while the interpreter
+     waited for it on exit.
+  5. **The child watches for its caller's death and then ends its own group**, SIGTERM first.
+     A hangup, `timeout(1)`, a supervisor and a few Ctrl-C at a call made off the main thread
+     all signal the caller's GROUP. Each used to end the child with its caller and would now end
+     the caller alone, and the caller is what enforces `timeout_s`: the same leak, by another
+     door. The child sends itself the SIGKILL on its way out, because the watching thread ends
+     with it.
+  6. **Only the first SIGTERM is raised; a second ends the child where it stands, unless the
+     caller is gone.** Dropped, it left a `factory()` that swallows the exception with nothing
+     but SIGKILL to end it, where one SIGTERM used to. And rules 5 and 6 were each right alone
+     and wrong together: a caller that timed out, sent the first and died in the grace period
+     had the child's own watch send the second, which stopped the cleanup half way and took the
+     watching thread, and its SIGKILL, with the child.
+
+  The handler of rule 2 has two edges of its own. A second review found them, after rule 6
+  passed its test:
+  7. **After a SIGTERM the handler stays for the rest of the child's life, and a process forked
+     from the child never has it.** Taken down when `factory()` ended, it left the caller of
+     rule 6, dying a moment later, to the same end: the child was on its way out, waiting for a
+     thread, and the watch's SIGTERM ended it before the SIGKILL had gone. Inherited across a
+     fork, it raised in a `multiprocessing` worker that `terminate()` had always ended, and
+     once the child was gone the worker took its dead parent for the dead caller and ignored
+     SIGTERM for good. A forked process is given back what SIGTERM did by a hook, and SIGTERM
+     is blocked across the fork until that hook has run: Python drops a signal a forked process
+     was sent before its hooks, when the signal has a Python handler, so a worker terminated
+     before it had run was never ended at all. The test written for the hook found that, in
+     copies of the code that had nothing wrong with them, and only while the machine was busy.
+     It now puts the worker on its parent's core, where it fails every time without the block.
+
+  And the block of rule 7 gave the handler a place it must not raise from. A third review found
+  it, with every test of rule 7 passing:
+  8. **While the main thread is in a fork, a SIGTERM stops the child without being raised.** A
+     fork runs hooks, and Python prints and drops what a hook raises, after skipping the rest of
+     that hook. Taken by the watch thread while the main thread had it blocked, the first
+     SIGTERM was raised at the top of the hook that takes the block off: the main thread kept
+     SIGTERM blocked for good, and so did every process it forked afterwards, which is the
+     worker no SIGTERM ends that the block was there to prevent. Raised in the hook of
+     `logging` it left the module's lock held instead. Neither needs a fault, only another hook
+     that keeps the main thread in the fork long enough for the watch thread to get to the
+     signal first; arranged so, both happened every time on Python 3.11 to 3.13. So a fork is
+     noted before the block goes on and until it has come off, and a handler that finds its
+     thread in one returns. `factory()` is then not unwound, which the docstring names as the
+     price of the block, with what is left: a hook registered after `factory()` began, and a
+     handler of `factory()`'s own that raises.
+
+  `tests/test_isolation.py` pins each, and each test was run against the code with its line
+  removed and failed. What this does not do is in the docstring rather than worked around: a call
+  waiting on a worker thread in the child, a child that ignores SIGTERM, a child that waits for
+  its threads after a SIGTERM, a SIGTERM that reaches the child while it forks, a child that
+  something else killed, the first Ctrl-C at a call made off the main thread, a process the
+  caller forked, the address space the watching thread takes out of `max_memory_mb`, and
+  Windows, where a timeout still ends the child alone.
 - **`import rlm_harness` must not import dspy.** `RLMTask` and `configure` are lazy
   re-exports in `__init__.py` (PEP 562). Don't make them eager. Every lazy name is ALSO imported
   under the `if TYPE_CHECKING:` block beside `__getattr__`. Without it, pyright (1.1.414, on the
