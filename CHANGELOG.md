@@ -4,10 +4,22 @@ All notable changes to `rlm-harness`. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). Versions track
 `rlm_harness/__init__.__version__` and `pyproject.toml` (kept in sync).
 
-## [Unreleased]
+## [2.7.0] - 2027-01-03
+
+`run_in_subprocess` can now return a large report or raise an exception with a long message
+without hanging. On POSIX, a timeout also stops other processes in the child's process group.
 
 ### Fixed
 
+- A large report or exception could fill the pipe and leave the caller waiting for a child
+  that had already finished its work. The caller now reads while the child sends. On POSIX,
+  `timeout_s` still applies if the transfer stalls. A timeout message distinguishes an incomplete
+  transfer from a child that sent its result but failed to exit in time. [#6](https://github.com/qazbnm456/rlm-harness/pull/6)
+- A sandbox could keep running after a timeout. On POSIX, the child now starts a new session.
+  A timeout signals its process group, and the child watches for its caller to exit so it can
+  stop the group if the caller dies. [#5](https://github.com/qazbnm456/rlm-harness/pull/5)
+- If the child runs out of memory while serializing its result, the caller can now receive
+  `MemoryError` with the reason.
 - Failed `LargeText` staging now cleans up partial input even when construction fails before
   the caller can close the object. Concurrent sandbox starts share one patched runner, and a
   failed write discards the incomplete copy.
@@ -18,6 +30,20 @@ All notable changes to `rlm-harness`. Format loosely follows
 - `download_model` cleans up redundant partial downloads after verifying the installed file.
   Interrupted downloads can still resume. A failed installation marker write cleans up its
   temporary file.
+
+### Upgrading
+
+- On POSIX, check factories that call `os.setsid()` or `os.setpgrp()`. The child already leads
+  its session, so those calls can raise `PermissionError`. The first `SIGTERM` normally raises
+  `SystemExit` in the child's main thread, giving cleanup code time to run during `grace_period_s`.
+- If the caller ignores `SIGCHLD`, `run_in_subprocess` now raises `RuntimeError` before starting
+  a child. Check the host's signal settings if you previously saw unexplained timeouts.
+- If you use `subprocess_step_runner` or call `run_in_subprocess` from a worker thread on POSIX,
+  set `timeout_s` to bound the wait. A single Ctrl-C at the terminal no longer reaches the child.
+- A CLI in a separate session can outlive a timeout when a worker thread is waiting for it,
+  including under `llm_query_batched`. On Windows, a timeout still stops only the child, and
+  a read already in progress can outlast the deadline. See the
+  [subprocess guide](rlm_harness/README.md#run_in_subprocess-a-safe-isolated-subprocess-primitive-isolationpy).
 
 ## [2.6.0] - 2026-12-21
 
