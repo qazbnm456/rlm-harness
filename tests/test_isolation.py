@@ -8,8 +8,11 @@ import atexit
 import functools
 import json
 import multiprocessing
+import multiprocessing.connection
 import os
+import pickle
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -62,9 +65,117 @@ def _boom_unpicklable():
 
 def _exit_without_relaying():
     # Simulates a child that dies WITHOUT ever going through the relay code -- e.g. os._exit,
-    # a segfault, or an external OOM kill -- proving the parent's own bounded queue.get() fires
-    # rather than hanging forever waiting for a payload that will never arrive.
+    # a segfault, or an external OOM kill -- proving the parent notices the exit rather than
+    # hanging forever waiting for a payload that will never arrive.
     os._exit(1)
+
+
+# Far more than a pipe holds, which on Linux is 65,536 bytes: there the largest ``str`` that came
+# back before the result was read first was 65,507 characters, a message of exactly that size.
+_MORE_THAN_A_PIPE_HOLDS = 4 * 1024 * 1024
+
+
+def _return_text(size):
+    return "x" * size
+
+
+def _raise_with_text(size):
+    raise ValueError("x" * size)
+
+
+class _NoMemoryForTheFirstPickle:
+    """Stands in for ``pickle`` in the child. Its first ``dumps`` finds no memory, which is what
+    the pickle of a result does when the result fits under ``max_memory_mb`` and a copy of it
+    does not."""
+
+    def __init__(self):
+        self._refused = False
+
+    def dumps(self, obj):
+        if not self._refused:
+            self._refused = True
+            raise MemoryError
+        return pickle.dumps(obj)
+
+
+def _return_a_result_there_is_no_memory_to_pickle():
+    import rlm_harness.isolation as isolation_module
+
+    isolation_module.pickle = _NoMemoryForTheFirstPickle()  # in the child, which ends with it
+    return "a result"
+
+
+def _return_one_end_of_a_pipe():
+    return multiprocessing.Pipe(duplex=False)[0]
+
+
+def _return_a_socket():
+    return socket.socket()
+
+
+class _HoldsASocket(Exception):
+    def __init__(self, message):
+        super().__init__(message)
+        self.sock = socket.socket()
+
+
+def _raise_holding_a_socket():
+    raise _HoldsASocket("the request failed")
+
+
+def _fork_a_sleeper(started):
+    """Leaves a process forked from this one: it holds every descriptor the child held, as a
+    worker of a fork-context pool does. ``started`` gets this process's pid and its."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            time.sleep(600)
+        finally:
+            os._exit(0)
+    _note(started, f"{os.getpid()} {pid}")
+
+
+def _fork_a_sleeper_then_exit_without_relaying(started):
+    """Dies as `_exit_without_relaying` does, with that process left behind."""
+    _fork_a_sleeper(started)
+    os._exit(1)
+
+
+def _fork_a_sleeper_then_return(started):
+    _fork_a_sleeper(started)
+    return "a result"
+
+
+def _fork_a_sleeper_then_return_text(started, size):
+    _fork_a_sleeper(started)
+    return "x" * size
+
+
+def _return_text_and_stop_after_its_length(stalled, size):
+    """Returns a result, having arranged for this process to stop itself as soon as it has
+    written the length of its message, and to say so in ``stalled``. Stopped from outside while
+    it is part way through a write, a sender does not stall where the signal finds it on every
+    platform: on Linux it stopped at once, and on macOS the write was finished first and the
+    whole message arrived (a review)."""
+    import rlm_harness.isolation as isolation_module
+
+    real = os.write
+
+    def write_then_stop_after_the_length(descriptor, data):
+        written = real(descriptor, data)
+        if len(data) == isolation_module._LENGTH.size and not os.path.exists(stalled):
+            _note(stalled, str(os.getpid()))
+            os.kill(os.getpid(), signal.SIGSTOP)
+        return written
+
+    os.write = write_then_stop_after_the_length
+    return "x" * size
+
+
+def _return_leaving_a_thread_asleep():
+    """The child does not exit until the thread has finished, as any Python process."""
+    threading.Thread(target=time.sleep, args=(600,)).start()
+    return "a result"
 
 
 def _sleep(seconds):
@@ -262,6 +373,17 @@ def _return_with_a_thread_that_does_not_finish(started):
 
 def _return_with_a_thread_that_finishes_once_the_caller_is_gone(started):
     return _return_with_a_thread_still_running(started, multiprocessing.parent_process().join)
+
+
+def _return_once_its_caller_is_gone(started):
+    """Ends its own caller and then returns by itself, so the child has a result and nobody to
+    send it to. SIGTERM is ignored first: the watch sends one when the caller dies, and raised
+    in ``factory()`` it would end the child with nothing to send."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    _note(started, str(os.getpid()))
+    os.kill(os.getppid(), signal.SIGKILL)
+    multiprocessing.parent_process().join()
+    return "a result"
 
 
 def _return_then_stay_in_an_exit_handler(started):
@@ -476,8 +598,8 @@ def test_picklable_exception_relays_unchanged():
 
 
 def test_unpicklable_exception_falls_back_to_a_runtime_error():
-    # Confirms the CHILD's synchronous test-pickle step catches this BEFORE ever calling
-    # queue.put() -- not merely "doesn't hang forever" as a weaker, after-the-fact observation.
+    # Confirms the CHILD pickles the exception itself and sends the fallback when that fails
+    # -- not merely "doesn't hang forever" as a weaker, after-the-fact observation.
     with pytest.raises(RuntimeError, match="_UnpicklableError"):
         run_in_subprocess(_boom_unpicklable)
 
@@ -487,7 +609,7 @@ def test_child_exiting_without_relaying_raises_a_clear_error_not_a_hang():
     with pytest.raises(RuntimeError, match="without delivering a result"):
         run_in_subprocess(_exit_without_relaying)
     elapsed = time.monotonic() - started
-    # Bounded by the internal queue-read timeout, not an indefinite hang.
+    # Noticed when the child exits, not an indefinite hang.
     assert elapsed < 30.0
 
 
@@ -529,6 +651,393 @@ def test_sigterm_ignoring_factory_escalates_to_sigkill(monkeypatch):
     proc = processes[0]
     assert proc.exitcode is not None
     assert not proc.is_alive()
+
+
+# ---- a result larger than the pipe it comes back through ----------------------------------
+
+@pytest.mark.parametrize("timeout_s", [120, None])
+def test_a_result_larger_than_a_pipe_holds_comes_back(timeout_s):
+    """A consumer's child returned a report, and the call ran until ``timeout_s`` and raised
+    ``TimeoutError`` for a ``factory()`` that had finished in a fraction of a second. The result
+    was sent through a pipe, the child could not exit until all of it was written, and the
+    caller waited for the child to exit before it read anything: past what the pipe holds, each
+    was waiting for the other. With no ``timeout_s`` the call never came back at all."""
+    result = _back_from(functools.partial(_return_text, _MORE_THAN_A_PIPE_HOLDS), timeout_s=timeout_s)
+    assert len(result) == _MORE_THAN_A_PIPE_HOLDS
+    assert result.count("x") == _MORE_THAN_A_PIPE_HOLDS
+
+
+@pytest.mark.parametrize("timeout_s", [120, None])
+def test_an_exception_larger_than_a_pipe_holds_comes_back(timeout_s):
+    """What ``factory()`` raises takes the same road, and an exception gets that large without
+    anyone meaning it to: a validation error that quotes the whole input in its message."""
+    with pytest.raises(ValueError) as raised:
+        _back_from(functools.partial(_raise_with_text, _MORE_THAN_A_PIPE_HOLDS), timeout_s=timeout_s)
+    (text,) = raised.value.args
+    assert len(text) == _MORE_THAN_A_PIPE_HOLDS
+    assert text.count("x") == _MORE_THAN_A_PIPE_HOLDS
+
+
+def test_a_result_there_is_no_memory_to_pickle_is_a_memory_error():
+    """The pickle takes room for more copies of the result, and ``max_memory_mb`` bounds them
+    all. Seen on Linux with a 20 MB ``str``: it was built from a cap of 80 or 90 MB and came back
+    from one of 140 or 150, and under the caps between the caller was told the result "is not
+    picklable", of a ``str``. A result that large used not to come back under any cap, so nobody
+    had been sent looking yet."""
+    with pytest.raises(MemoryError, match="no memory left to pickle its result of type 'str'"):
+        run_in_subprocess(_return_a_result_there_is_no_memory_to_pickle, timeout_s=120)
+
+
+_arranged_for_posix = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="What this arranges is POSIX: a fork, a SIGKILL, a SIGSTOP, a pipe read as it "
+    "fills. On Windows the result is still one message of a `Connection`.",
+)
+
+
+def _act_once_the_message_has_begun(monkeypatch, processes, act):
+    """Call ``act(child)`` once, when the start of the child's message is in the pipe and before
+    the caller reads any of it. A message larger than the pipe holds cannot all be in there, and
+    its sender is waiting for room. Returns the list that says whether it was called."""
+    import rlm_harness.isolation as isolation_module
+
+    real = isolation_module._Reader.pull
+    acted = []
+
+    def pull_once_acted(self):
+        if not acted and multiprocessing.connection.wait([self.receiver], 0):
+            acted.append(processes[-1].pid)
+            act(processes[-1])
+        real(self)
+
+    monkeypatch.setattr(isolation_module._Reader, "pull", pull_once_acted)
+    return acted
+
+
+def _kill(child):
+    """SIGKILL, and no wait for it to land: a sender that was waiting for room in the pipe writes
+    nothing more once it is sent, and the caller finds the child dead when it asks."""
+    os.kill(child.pid, signal.SIGKILL)
+
+
+@_arranged_for_posix
+def test_a_child_killed_part_way_through_its_result_is_not_waited_for(monkeypatch):
+    """A child that something kills while it is writing its result leaves part of a message in
+    the pipe. The caller's own copy of the sending end kept that pipe open, so the read waited
+    for the rest for good, with ``timeout_s`` set as well: it was the read that did not come
+    back, after the wait that ``timeout_s`` bounds. The child is killed here once the start of
+    its message is in the pipe."""
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    killed = _act_once_the_message_has_begun(monkeypatch, processes, _kill)
+    with pytest.raises(RuntimeError, match="without delivering a result"):
+        _back_from(functools.partial(_return_text, _MORE_THAN_A_PIPE_HOLDS), timeout_s=120)
+    assert killed, "the child was never killed, so this saw an ordinary call"
+
+
+@_arranged_for_posix
+def test_a_child_killed_part_way_is_not_waited_for_while_a_process_it_forked_lives(
+    tmp_path, monkeypatch
+):
+    """A process forked from the child holds the sending end of the pipe too, so the pipe does
+    not end when the child is killed. The read waited for the rest of the message for as long
+    as that process lived, which here is ten minutes. Nothing is waited for inside a read any
+    more, and the child is asked every half second."""
+    started = tmp_path / "started"
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    killed = _act_once_the_message_has_begun(monkeypatch, processes, _kill)
+    try:
+        with pytest.raises(RuntimeError, match="without delivering a result"):
+            _back_from(
+                functools.partial(
+                    _fork_a_sleeper_then_return_text, str(started), _MORE_THAN_A_PIPE_HOLDS
+                )
+            )
+        assert killed, "the child was never killed, so this saw an ordinary call"
+    finally:
+        if started.exists():
+            _kill_quietly(*_pids(started))
+
+
+@_arranged_for_posix
+def test_a_sender_that_stalls_part_way_is_ended_at_the_limit_and_not_waited_for(
+    tmp_path, monkeypatch
+):
+    """The result was read with ``recv_bytes()``, which comes back when the whole message has.
+    A sender that stalled after the length of its message kept the caller in that read past
+    ``timeout_s`` for as long as it stalled: 2.69 s for a stall of 2.4 s, with ``timeout_s=1``
+    (a review, on macOS). The sender stops itself here as soon as it has written that length,
+    and is never let go on: a call that waited for it would not come back.
+
+    A limit that passes before the child has begun to send measures nothing, and how long that
+    takes is the machine's business, so such a run is repeated with a longer one."""
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    try:
+        for attempt, timeout_s in enumerate((2.0, 10.0, 60.0)):
+            stalled = tmp_path / f"stalled-{attempt}"
+            with pytest.raises(TimeoutError) as caught:
+                _back_from(
+                    functools.partial(
+                        _return_text_and_stop_after_its_length,
+                        str(stalled),
+                        _MORE_THAN_A_PIPE_HOLDS,
+                    ),
+                    timeout_s=timeout_s,
+                    grace_period_s=0.2,
+                )
+            if stalled.exists():
+                break
+        else:
+            pytest.fail("the child never got as far as sending, so nothing was measured")
+        assert "its result had not arrived in full" in str(caught.value)
+        child = processes[-1]
+        assert _pids(stalled) == [child.pid]
+        assert child.exitcode == -signal.SIGKILL, "the sender was not ended and collected"
+    finally:
+        for child in processes:
+            if child.is_alive():
+                child.kill()
+
+
+@_arranged_for_posix
+def test_a_child_that_dies_without_a_result_is_noticed_while_a_process_it_forked_lives(tmp_path):
+    """What says a child has exited is its sentinel, one end of a pipe, and a process forked
+    from the child holds the other end, as it holds the sending end of the result's pipe. While
+    that process lives neither says anything. A call with no ``timeout_s`` that only waited on
+    the two stayed in that wait until the forked process ended, which here is ten minutes
+    away: so the child itself has to be asked."""
+    started = tmp_path / "started"
+    try:
+        with pytest.raises(RuntimeError, match="without delivering a result"):
+            _back_from(
+                functools.partial(_fork_a_sleeper_then_exit_without_relaying, str(started))
+            )
+    finally:
+        if started.exists():
+            _kill_quietly(*_pids(started))
+
+
+@_arranged_for_posix
+@pytest.mark.parametrize("timeout_s", [600, None])
+def test_a_child_that_answered_is_not_waited_for_while_a_process_it_forked_lives(
+    tmp_path, timeout_s
+):
+    """The same quiet sentinel, after the result. ``join(timeout)`` waits on it, so a child
+    that had answered and left a process holding its descriptors kept a call WITH a
+    ``timeout_s`` waiting until the limit, and only then got its result back: the limit here is
+    ten minutes, which is what the call used to take. With no limit the wait is on the sentinel
+    too, so that an exception raised in it reaches the caller, and the child is asked there as
+    well."""
+    started = tmp_path / "started"
+    try:
+        result = _back_from(
+            functools.partial(_fork_a_sleeper_then_return, str(started)), timeout_s=timeout_s
+        )
+    finally:
+        if started.exists():
+            _kill_quietly(*_pids(started))
+    assert result == "a result"
+
+
+def test_a_result_that_arrives_after_the_caller_looked_is_not_lost(monkeypatch):
+    """A wait that ends at the deadline finds nothing to read. A child that then sends its
+    result and exits, before the caller has asked whether it is still there, is not a child
+    that "exited without delivering a result": the caller had read the pipe once, before the
+    last moment at which the child could be found gone. The first look here is made to see
+    nothing and to come back only once the child has exited, which a small result lets it do
+    unread."""
+    import rlm_harness.isolation as isolation_module
+
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    real = isolation_module._received
+    looks = []
+
+    def look_before_anything_was_sent(receiver):
+        looks.append(receiver)
+        if len(looks) > 1:
+            return real(receiver)
+        multiprocessing.connection.wait([processes[-1].sentinel])
+        return None
+
+    monkeypatch.setattr(isolation_module, "_received", look_before_anything_was_sent)
+    assert _back_from(functools.partial(_add, 2, 3), timeout_s=120) == 5
+
+
+def test_a_result_from_a_child_that_has_not_exited_in_time_is_discarded_and_said_to_be(monkeypatch):
+    """``timeout_s`` is also the limit on the child's exit, which comes after the threads
+    ``factory()`` left running. A child still there at the limit is stopped and the call raises
+    ``TimeoutError``, as it always did, and the result goes with it. What changed is that the
+    caller has read that result by then, and the message said "factory() did not finish": of a
+    ``factory()`` whose result was in hand. The wait for the exit is skipped here, which is the
+    limit passing with the child still there."""
+    import rlm_harness.isolation as isolation_module
+
+    monkeypatch.setattr(isolation_module, "_gone_by", lambda process, deadline: False)
+    with pytest.raises(TimeoutError, match="its result was read.*the result is discarded"):
+        _back_from(_return_leaving_a_thread_asleep, timeout_s=120)
+
+
+def test_a_child_that_exits_after_it_was_found_still_there_is_a_timeout(monkeypatch):
+    """The caller asks once whether the child is gone and acts on that answer twice: for the
+    second look at the pipe, and for the timeout. It used to ask twice. A child that was still
+    there at the first asking, and then sent its result and exited, was gone at the second: no
+    second look, no timeout, and "exited without delivering a result" for a result that was in
+    the pipe. The answer here is "still there", and it is given once the child has sent its
+    result and exited."""
+    import rlm_harness.isolation as isolation_module
+
+    def still_there_and_then_it_exits(process, deadline):
+        multiprocessing.connection.wait([process.sentinel])
+        return False
+
+    monkeypatch.setattr(
+        isolation_module, "_wait_for_a_result", lambda process, receiver, deadline: None
+    )
+    monkeypatch.setattr(isolation_module, "_received", lambda receiver: None)
+    monkeypatch.setattr(isolation_module, "_gone_by", still_there_and_then_it_exits)
+    with pytest.raises(TimeoutError, match="did not finish within 120s"):
+        _back_from(functools.partial(_add, 2, 3), timeout_s=120)
+
+
+@_arranged_for_posix
+@pytest.mark.parametrize("interrupted", [False, True], ids=["returns", "interrupted"])
+def test_a_child_that_something_else_collected_is_gone_and_is_not_signalled(
+    monkeypatch, interrupted
+):
+    """An ``os.waitpid(-1, ...)`` anywhere in the caller's process, or a ``SIGCHLD`` ignored
+    where the call cannot see it, collects the child before this call can, and ``is_alive()``
+    is then true of that child for ever: nothing is left to ask about. (A ``SIGCHLD`` the call
+    can see ignored is refused, and has a test of its own.) The wait for the exit looped on
+    ``is_alive()``, so it spun a core until ``timeout_s``, discarded a result it had read, and
+    signalled a pid that had been free to become another process's for all that time. The
+    child is collected here by the test, once it has exited and before the call has asked
+    about it. An interrupt that comes after the call has found the child gone signals nothing
+    either: that is the second case, where the first look reads nothing and the second is
+    interrupted."""
+    import rlm_harness.isolation as isolation_module
+
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    real = isolation_module._received
+    collected = []
+
+    def look_once_something_else_has_collected_the_child(receiver):
+        if not collected:
+            (child,) = processes
+            multiprocessing.connection.wait([child.sentinel])
+            collected.append(os.waitpid(child.pid, 0))
+            return None if interrupted else real(receiver)
+        raise _Interrupt
+
+    stops = []
+    monkeypatch.setattr(
+        isolation_module, "_received", look_once_something_else_has_collected_the_child
+    )
+    # Not the real one, which signals: run against the loop this replaced, the pid it is
+    # given has been free for two minutes.
+    monkeypatch.setattr(isolation_module, "_stop", lambda process, grace: stops.append(process))
+    try:
+        if interrupted:
+            with pytest.raises(_Interrupt):
+                _back_from(functools.partial(_add, 2, 3), timeout_s=120)
+        else:
+            assert _back_from(functools.partial(_add, 2, 3), timeout_s=120) == 5
+        # What it costs, and the docstring says so: ``multiprocessing`` never learns that this
+        # child exited, and keeps the ``Process`` and its two descriptors for good.
+        (child,) = processes
+        assert child.exitcode is None
+        assert child in multiprocessing.active_children()
+    finally:
+        # Tidied here, for the rest of the run: `_back_from` kills the children that
+        # ``multiprocessing`` lists as live, and this one's pid is no longer its own.
+        if collected:
+            (child,) = processes
+            child._popen.returncode = os.waitstatus_to_exitcode(collected[0][1])
+    assert not stops, "a pid that was no longer the child's was signalled"
+
+
+def test_what_the_callers_own_handler_raises_in_the_read_reaches_the_caller(monkeypatch):
+    """The result is read on the caller's thread, where a signal handler of the caller's can
+    raise. What a watchdog raises is ``TimeoutError``, an ``OSError``, and any ``OSError`` out
+    of the read was taken for "no result": the exception was lost, and the call returned the
+    result as if nothing had been raised, or waited out ``timeout_s`` for a child whose message
+    nobody was reading. It is raised here from inside the read, as a handler would raise it:
+    from ``os.read`` of the pipe where the caller reads it as it fills, and from
+    ``recv_bytes()`` on Windows."""
+    import rlm_harness.isolation as isolation_module
+
+    theirs = TimeoutError("the caller's own watchdog")
+    reads = []
+    if isolation_module._OWN_FRAMING:
+        real_init = isolation_module._Reader.__init__
+        real_read = os.read
+        descriptors = []
+
+        def init_that_notes_the_descriptor(self, receiver):
+            real_init(self, receiver)
+            descriptors.append(receiver.fileno())
+
+        def read_with_a_handler_raising_in_it(descriptor, size):
+            if descriptor in descriptors and not reads:
+                reads.append(descriptor)
+                raise theirs
+            return real_read(descriptor, size)
+
+        monkeypatch.setattr(isolation_module._Reader, "__init__", init_that_notes_the_descriptor)
+        monkeypatch.setattr(os, "read", read_with_a_handler_raising_in_it)
+    else:
+        real = multiprocessing.connection._ConnectionBase.recv_bytes
+
+        def recv_bytes_with_a_handler_raising_in_it(self, *args):
+            reads.append(self)
+            if len(reads) == 1:
+                raise theirs
+            return real(self, *args)
+
+        monkeypatch.setattr(
+            multiprocessing.connection._ConnectionBase,
+            "recv_bytes",
+            recv_bytes_with_a_handler_raising_in_it,
+        )
+    with pytest.raises(TimeoutError) as raised:
+        _back_from(functools.partial(_add, 2, 3), timeout_s=120)
+    assert raised.value is theirs
+
+
+def test_a_result_that_holds_a_connection_is_not_a_descriptor_of_the_callers_own():
+    """Plain ``pickle`` copies a ``multiprocessing`` ``Connection`` as the NUMBER of its
+    descriptor. In the caller that number is some descriptor of the caller's own, and dropping
+    the result closed it. The ``Queue`` the result used to go through wrote with
+    ``ForkingPickler``, which sends an offer to hand the descriptor over; the child is gone
+    before the caller can take it up, so the call raised, and has to go on raising."""
+    try:
+        result = _back_from(_return_one_end_of_a_pipe, timeout_s=120)
+    except TimeoutError:
+        raise  # the call's own, of a child that never answered: an ``OSError`` too, and not this
+    except OSError:
+        return
+    result._handle = None  # so that dropping it closes nothing of this process's
+    pytest.fail("the caller was handed a Connection whose descriptor number the child chose")
+
+
+def test_a_result_that_plain_pickle_refuses_is_still_said_to_be_unpicklable():
+    """What is sent is ``ForkingPickler``'s, and before it comes the check the child always
+    made, with plain ``pickle``, which refuses more. A ``socket`` is to ``ForkingPickler`` what
+    a ``Connection`` is, an offer to hand a descriptor over: without the check the caller got
+    the ``OSError`` of an offer nobody was left to keep, where it had been told what was wrong
+    with the result."""
+    with pytest.raises(RuntimeError, match="its result of type 'socket' is not picklable"):
+        _back_from(_return_a_socket, timeout_s=120)
+
+
+def test_an_exception_that_holds_a_socket_comes_back_as_its_own_text():
+    """The same check, for what ``factory()`` raised: without it the exception reached the
+    caller as that ``OSError``, with nothing of its own type or text."""
+    with pytest.raises(RuntimeError, match="_HoldsASocket: the request failed"):
+        _back_from(_raise_holding_a_socket, timeout_s=120)
 
 
 # ---- what a stopped child leaves behind (POSIX) -------------------------------------------
@@ -586,7 +1095,7 @@ def test_sigterm_reaches_the_factory_as_system_exit_so_its_cleanup_runs(tmp_path
 
 @_posix_only
 @pytest.mark.parametrize("factory", [_sleep_then_clean_up, _swallow_sigterm_and_return])
-def test_a_child_ended_by_a_sigterm_from_elsewhere_relays_nothing(tmp_path, monkeypatch, factory):
+def test_a_child_ended_by_a_sigterm_from_elsewhere_relays_nothing(tmp_path, factory):
     """The child turns SIGTERM into ``SystemExit``, and what ``factory()`` raises is relayed and
     raised in the caller. Relayed here, a `kill` of the child from anywhere would raise
     ``SystemExit`` in the process that was waiting for it, which for a server's main thread is
@@ -594,9 +1103,6 @@ def test_a_child_ended_by_a_sigterm_from_elsewhere_relays_nothing(tmp_path, monk
     gets it from a ``factory()`` that caught the exception and returned something as well: a
     child that was told to stop does not answer. The file is what says the exception got as far
     as ``factory()``: a child that the signal ended where it stood relays nothing either."""
-    import rlm_harness.isolation as isolation_module
-
-    monkeypatch.setattr(isolation_module, "_RESULT_QUEUE_TIMEOUT_S", 0.5)
     started = tmp_path / "started"
 
     def send():
@@ -613,14 +1119,11 @@ def test_a_child_ended_by_a_sigterm_from_elsewhere_relays_nothing(tmp_path, monk
 
 
 @_posix_only
-def test_a_second_sigterm_ends_a_child_that_swallowed_the_first(tmp_path, monkeypatch):
+def test_a_second_sigterm_ends_a_child_that_swallowed_the_first(tmp_path):
     """A ``factory()`` with an ``except BaseException`` around its loop swallows the exception
     the first SIGTERM is raised as, and carries on. Before the child handled the signal, one
     SIGTERM ended such a child; if every later one were dropped as well, nothing short of
     SIGKILL would. The second is not raised: it ends the child where it stands."""
-    import rlm_harness.isolation as isolation_module
-
-    monkeypatch.setattr(isolation_module, "_RESULT_QUEUE_TIMEOUT_S", 0.5)
     started = tmp_path / "started"
     swallowed = tmp_path / "started.swallowed"
 
@@ -650,11 +1153,8 @@ def test_sigterm_does_what_it_did_before_once_the_factory_has_returned(tmp_path,
     exit with a status of its own making. The handler is still set, for a caller that dies,
     and what it does for one that has not is what the default did.
 
-    How the child ended is what this is about, and not what the caller got. The result goes to
-    the caller through a thread of its own, and a child ended where it stands may not have sent
-    it yet, which was as true when the default ended it."""
-    import rlm_harness.isolation as isolation_module
-
+    The caller has the result by then: the child sends it before it exits, and so before any
+    exit handler of its own."""
     processes = []
     _patch_process_capture(monkeypatch, processes)
     started = tmp_path / "started"
@@ -666,18 +1166,16 @@ def test_sigterm_does_what_it_did_before_once_the_factory_has_returned(tmp_path,
         pids.extend(_pids(started))
         os.kill(pids[0], signal.SIGTERM)
 
-    monkeypatch.setattr(isolation_module, "_RESULT_QUEUE_TIMEOUT_S", 0.5)
     sender = _Sender(send)
     try:
         try:
-            run_in_subprocess(
+            result = run_in_subprocess(
                 functools.partial(_return_then_stay_in_an_exit_handler, str(started)),
                 timeout_s=120,
             )
-        except RuntimeError as not_delivered:
-            assert "without delivering a result" in str(not_delivered)
         finally:
             sender.finish()
+        assert result == "a result"
         assert processes[0].exitcode == -signal.SIGTERM
     finally:
         _kill_quietly(*pids)
@@ -770,7 +1268,7 @@ def test_a_sigterm_sent_to_a_forked_process_before_its_hooks_are_done_still_ends
     ],
 )
 def test_a_sigterm_that_arrives_during_a_fork_leaves_nothing_blocked(
-    tmp_path, monkeypatch, when, raised_in_a_fork_hook
+    tmp_path, when, raised_in_a_fork_hook
 ):
     """A handler that raises has to have somewhere to raise. During a fork the main thread is in
     the fork's hooks, and Python prints and drops what a hook raises, after skipping the rest of
@@ -786,9 +1284,6 @@ def test_a_sigterm_that_arrives_during_a_fork_leaves_nothing_blocked(
 
     The child ends as one that swallowed its SIGTERM does, without an answer, which is also what
     says the signal was sent."""
-    import rlm_harness.isolation as isolation_module
-
-    monkeypatch.setattr(isolation_module, "_RESULT_QUEUE_TIMEOUT_S", 0.5)
     noted = tmp_path / "noted"
     with pytest.raises(RuntimeError, match="without delivering a result"):
         run_in_subprocess(
@@ -815,27 +1310,33 @@ class _Interrupt(BaseException):
 
 
 @_posix_only
-@pytest.mark.parametrize("where", ["start", "join"])
+@pytest.mark.parametrize("where", ["start", "wait"])
 def test_an_interrupted_call_ends_the_child_and_what_it_started(tmp_path, monkeypatch, where):
     """Ctrl-C on the thread that made the call. The child is in its own session, so the
     terminal's SIGINT no longer reaches it: without this the interrupt left it running, and the
     interpreter then waited for it on exit. Raised once the child's processes are known to be
-    running, in the wait for the factory and in the step before it, which has already started
-    the child when it is interrupted."""
+    running, in the wait for the result and in the step before it, which has already started
+    the child when it is interrupted. The wait is ``multiprocessing.connection.wait``, and the
+    first call of it in a call is the one for the result."""
     started = tmp_path / "started"
-    real = getattr(multiprocessing.process.BaseProcess, where)
+    owner, name = {
+        "start": (multiprocessing.process.BaseProcess, "start"),
+        "wait": (multiprocessing.connection, "wait"),
+    }[where]
+    real = getattr(owner, name)
     calls = []
 
-    def interrupted(self, *args):
+    def interrupted(*args, **kwargs):
         calls.append(args)
         if len(calls) > 1:
-            return real(self, *args)  # the reap that follows the kill
+            # The grace period's wait, and the reap that follows the kill.
+            return real(*args, **kwargs)
         if where == "start":
-            real(self)
+            real(*args, **kwargs)
         _wait_for(started.exists, timeout=60, what="the child to start its processes")
         raise _Interrupt
 
-    monkeypatch.setattr(multiprocessing.process.BaseProcess, where, interrupted)
+    monkeypatch.setattr(owner, name, interrupted)
     with pytest.raises(_Interrupt):
         run_in_subprocess(
             functools.partial(_start_two_processes_then_sleep, str(started)), timeout_s=120
@@ -847,6 +1348,180 @@ def test_an_interrupted_call_ends_the_child_and_what_it_started(tmp_path, monkey
         _assert_gone(deaf)
     finally:
         _kill_quietly(child, plain, deaf)
+
+
+@_posix_only
+def test_a_watchdog_in_the_wait_for_the_exit_reaches_the_caller_with_no_limit_set(monkeypatch):
+    """With no ``timeout_s`` the wait for the child's exit was one ``join()``, and
+    ``multiprocessing`` collects a child inside an ``except OSError``. What a signal handler of
+    the caller's raised there (a watchdog's ``TimeoutError`` is an ``OSError``) ended the
+    ``join()`` without a trace: the call returned the result as if nothing had been raised, and
+    left the child running. The child here has answered and stays, on a thread ``factory()``
+    left, and the alarm is set once the call starts to wait for its exit.
+
+    A real signal, so the call is made on this thread, where handlers run. Where in the wait
+    the alarm lands does not decide this, but for the instant in which ``multiprocessing`` is
+    asked after the child, where it is lost: this thread would have to be held up for the 0.2 s
+    between setting the alarm and the first wait, and the test then fails after two minutes."""
+    import rlm_harness.isolation as isolation_module
+
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    theirs = TimeoutError("the caller's own watchdog")
+    real = isolation_module._gone_by
+
+    def raise_theirs(signum, frame):
+        raise theirs
+
+    def gone_by_with_the_alarm_set(process, deadline):
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        return real(process, deadline)
+
+    def end_the_child():
+        for child in processes:
+            child.kill()
+
+    monkeypatch.setattr(isolation_module, "_gone_by", gone_by_with_the_alarm_set)
+    # Not reached unless the alarm is lost and the call waits on: it then ends in a failure of
+    # this test, and not in ten minutes of waiting for the thread.
+    backstop = threading.Timer(120, end_the_child)
+    backstop.daemon = True
+    before = signal.signal(signal.SIGALRM, raise_theirs)
+    try:
+        backstop.start()
+        with pytest.raises(TimeoutError) as caught:
+            run_in_subprocess(_return_leaving_a_thread_asleep)
+        assert caught.value is theirs
+        (child,) = processes
+        assert not child.is_alive(), "the child was left running"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+        backstop.cancel()
+        end_the_child()
+
+
+@_posix_only
+def test_a_wait_for_the_exit_that_was_cut_short_is_an_error_and_the_child_is_stopped(monkeypatch):
+    """Once the child's descriptors are closed the caller is inside ``multiprocessing``'s own
+    wait, and that wait discards an ``OSError`` raised in it. The ``join()`` comes back with
+    nothing, as it does for a child that something else collected. Taken for that child, one
+    that was still running was left running, and the caller was told that it had "exited
+    without delivering a result". So the kernel is asked which of the two it is. Arranged
+    here: the sentinel is said to be readable and the ``join()`` that follows comes back at
+    once, as soon as the child is started. That child has not reached ``factory()`` or made its
+    session yet, so the stop this sees is the one by pid alone, and not the group's."""
+    import rlm_harness.isolation as isolation_module
+
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    real_wait = multiprocessing.connection.wait
+    real_join = multiprocessing.process.BaseProcess.join
+    arranged = []
+
+    def wait_that_finds_the_descriptors_closed(object_list, *args, **kwargs):
+        if _is_the_wait_for_the_exit(object_list, processes) and not arranged:
+            arranged.append("wait")
+            return list(object_list)
+        return real_wait(object_list, *args, **kwargs)
+
+    def join_that_is_cut_short(self, timeout=None):
+        if arranged == ["wait"]:
+            arranged.append("join")
+            return None
+        return real_join(self, timeout)
+
+    monkeypatch.setattr(
+        isolation_module, "_wait_for_a_result", lambda process, receiver, deadline: None
+    )
+    monkeypatch.setattr(multiprocessing.connection, "wait", wait_that_finds_the_descriptors_closed)
+    monkeypatch.setattr(multiprocessing.process.BaseProcess, "join", join_that_is_cut_short)
+    try:
+        with pytest.raises(RuntimeError, match="the wait for the child to exit was cut short"):
+            _back_from(functools.partial(_sleep, 600))
+        assert arranged == ["wait", "join"]
+        (child,) = processes
+        assert not child.is_alive(), "the child was left running"
+    finally:
+        for child in processes:
+            if child.is_alive():
+                child.kill()
+
+
+@_posix_only
+def test_a_process_that_ignores_sigchld_is_refused_before_a_child_is_started(monkeypatch):
+    """The kernel collects every child of a process that ignores ``SIGCHLD``, and
+    ``multiprocessing`` is never told. Such a caller got a ``TimeoutError`` from every call,
+    for a ``factory()`` that had finished. Let through to its result, it kept a ``Process`` and
+    two descriptors of every call, and its 508th failed with ``Too many open files``. So it is
+    told at the first, before anything is started. The signal is ignored here for the length of
+    the call only, on this thread, which is the one that may set it."""
+    processes = []
+    _patch_process_capture(monkeypatch, processes)
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        with pytest.raises(RuntimeError, match="this process ignores SIGCHLD"):
+            run_in_subprocess(functools.partial(_add, 2, 3))
+        assert processes == [], "a child was started"
+    finally:
+        signal.signal(signal.SIGCHLD, before)
+    assert _back_from(functools.partial(_add, 2, 3), timeout_s=120) == 5
+
+
+@_posix_only
+def test_a_caller_that_handles_sigchld_itself_is_not_refused():
+    """Only a ``SIGCHLD`` that is ignored is refused. A process that handles the signal still
+    has its children to collect, and ``multiprocessing`` works in it as it does with the
+    default. Refused for anything but the default, every host that has a handler lost the
+    call."""
+    before = signal.signal(signal.SIGCHLD, lambda signum, frame: None)
+    try:
+        assert _back_from(functools.partial(_add, 2, 3), timeout_s=120) == 5
+    finally:
+        signal.signal(signal.SIGCHLD, before)
+
+
+@_posix_only
+def test_a_child_that_the_asking_itself_collects_is_gone(monkeypatch):
+    """`_no_longer_a_child` asks the kernel with a ``waitpid`` that does not wait, and there are
+    three answers to it. A child that is still running is still a child. One that something
+    else collected is not. And one that has exited since the ``join()`` that was cut short is
+    collected by the asking itself, and is gone as well: taken for a child that is still there,
+    it was an error about a wait cut short, and a signal to a pid that this very call had just
+    freed. What the kernel said is recorded here, to know which of the three each call got. The
+    child is one of ``subprocess``: it has a pid as the kit's own has, and ``subprocess`` goes
+    on working when something else has collected its child."""
+    import rlm_harness.isolation as isolation_module
+
+    real = os.waitpid
+    kernel = []
+
+    def waitpid_recorded(pid, options):
+        try:
+            answer = real(pid, options)
+        except ChildProcessError:
+            kernel.append("not a child")
+            raise
+        kernel.append("collected" if answer[0] else "still there")
+        return answer
+
+    monkeypatch.setattr(os, "waitpid", waitpid_recorded)
+    runs_until_its_input_is_closed = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+    with subprocess.Popen(runs_until_its_input_is_closed, stdin=subprocess.PIPE) as child:
+        assert isolation_module._no_longer_a_child(child) is False
+        assert kernel == ["still there"]
+        child.stdin.close()
+        end = time.monotonic() + 60
+        while True:
+            said = isolation_module._no_longer_a_child(child)
+            if kernel[-1] != "still there":
+                break
+            assert time.monotonic() < end, "the child did not exit"
+            time.sleep(0.01)
+        assert kernel[-1] == "collected"
+        assert said is True, "a child this call collected was taken for one still there"
+        assert isolation_module._no_longer_a_child(child) is True
+        assert kernel[-1] == "not a child"
 
 
 @_posix_only
@@ -1185,6 +1860,26 @@ def test_a_child_with_no_watch_still_ends_on_sigterm_once_its_caller_is_gone(tmp
 
 
 @_posix_only
+def test_a_child_with_nobody_left_to_read_its_result_exits_without_a_traceback(tmp_path):
+    """The caller can be gone by the time the child sends its result, and the write then fails
+    with ``BrokenPipeError``. The ``Queue`` dropped that error in its feeder thread. Raised out
+    of the child, it was a traceback on the stderr of a child whose caller had just been killed.
+    The child ended either way. What the caller and the child print goes to one file here."""
+    caller, started = _start_a_caller(tmp_path, _return_once_its_caller_is_gone, grace_period_s=1.0)
+    try:
+        caller.wait(timeout=120)
+        (child,) = _pids(started)
+        _assert_gone(child, timeout=60)
+        printed = (tmp_path / "caller.log").read_text(encoding="utf-8")
+        assert "Traceback" not in printed and "BrokenPipeError" not in printed, printed
+    finally:
+        caller.kill()
+        caller.wait()
+        if started.exists():
+            _kill_quietly(*_pids(started))
+
+
+@_posix_only
 def test_a_process_forked_from_the_child_ends_nothing_for_a_caller_that_is_gone(tmp_path):
     """What the child does once its caller is gone is the child's to do. A process forked from
     it is a copy of the child, with the caller's pipe, the handlers registered for the child's
@@ -1227,21 +1922,18 @@ def test_local_lambda_fails_with_a_clear_pickling_error_not_a_hang():
 
 
 def test_max_memory_mb_never_silently_unenforced():
-    # POSIX-only. Three observed outcomes, all acceptable -- the ONE thing that must never happen
-    # is silently succeeding with the cap unenforced, or hanging:
+    # POSIX-only. Three outcomes are accepted -- the ONE thing that must never happen is silently
+    # succeeding with the cap unenforced, or hanging:
     #   1. MemoryError, relayed cleanly -- RLIMIT_AS is genuinely lowerable and enforced (Linux).
     #   2. ValueError, relayed cleanly -- the OS refuses to lower RLIMIT_AS at all (confirmed on
     #      macOS: setrlimit itself fails regardless of the requested value).
-    #   3. (Confirmed on real Linux CI, not just reasoned about) RLIMIT_AS IS enforced and the
-    #      child correctly hits MemoryError -- but the child is now so memory-constrained that
-    #      even multiprocessing.Queue's OWN internal feeder thread fails to start
-    #      ("RuntimeError: can't start new thread"), which crashes the child before it can relay
-    #      ANYTHING. There is no viable fallback here: a resource-exhausted process cannot be made
-    #      to successfully report its own resource exhaustion through a mechanism (a new thread)
-    #      that itself needs resources. This is indistinguishable, from the PARENT's side, from an
-    #      external kill -- and IS handled by the exact same safety net: the parent's own bounded
-    #      queue.get() times out and raises the generic "child exited without delivering a result"
-    #      RuntimeError. Accepted and expected, not a bug -- the cap was still genuinely enforced.
+    #   3. The generic "child exited without delivering a result" RuntimeError: RLIMIT_AS IS
+    #      enforced, the child hit MemoryError, and it could not relay it. This was the outcome
+    #      on Linux CI while the relay went through a multiprocessing.Queue, whose own thread
+    #      had no room to start under the cap ("RuntimeError: can't start new thread"). The
+    #      child writes from its main thread now, and on Linux with Python 3.11 to 3.13 this
+    #      was outcome 1 eight times of eight. Still accepted: how much room a platform leaves a
+    #      child under a cap is the platform's business, and the cap was enforced either way.
     pytest.importorskip("resource")
     started = time.monotonic()
     with pytest.raises((MemoryError, ValueError, RuntimeError)):
@@ -1278,6 +1970,32 @@ def _time_out_once_started(tmp_path, factory, **options):
         if started.exists():
             return started
     pytest.fail("the child never got as far as its factory, so nothing was measured")
+
+
+def _back_from(factory, **options):
+    """What ``run_in_subprocess(factory, **options)`` returned, and what it raised is raised
+    here. The call is made on a thread: one that is not back after two and a half minutes fails
+    the test, where made on this thread it would hang the whole run, and the child it was
+    waiting for is killed."""
+    outcome = []
+
+    def call():
+        try:
+            outcome.append((True, run_in_subprocess(factory, **options)))
+        except BaseException as exc:  # raised again below, on the test's thread
+            outcome.append((False, exc))
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(150)
+    if not outcome:
+        for child in multiprocessing.active_children():
+            child.kill()
+        pytest.fail("the call never came back")
+    returned, what = outcome[0]
+    if not returned:
+        raise what
+    return what
 
 
 class _Sender:
@@ -1349,6 +2067,12 @@ def _kill_quietly(*pids):
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+def _is_the_wait_for_the_exit(object_list, processes):
+    """Whether a call of ``multiprocessing.connection.wait`` is the one for the child's sentinel
+    alone. ``Connection.poll()`` calls it as well, with the connection alone."""
+    return len(processes) == 1 and list(object_list) == [processes[0].sentinel]
 
 
 def _patch_process_capture(monkeypatch, out_list):

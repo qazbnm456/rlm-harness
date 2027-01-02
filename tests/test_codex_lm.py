@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-import multiprocessing
 import os
 import signal
 import subprocess
@@ -18,7 +17,7 @@ import pytest
 dspy = pytest.importorskip("dspy")
 
 import rlm_harness
-from rlm_harness import RLMConfig, RLMTask, _dspy_compat, community, configure, run_in_subprocess
+from rlm_harness import RLMConfig, RLMTask, _dspy_compat, community, configure, isolation, run_in_subprocess
 from rlm_harness.community import CodexLM, codex_lm
 from rlm_harness.testing import ScriptedInterpreter, submit
 
@@ -403,16 +402,17 @@ def test_a_run_in_subprocess_timeout_stops_the_cli_under_llm_query_only(
     The first child leaves as soon as it has ended its CLI. The second is killed at the end of the
     grace period. Both periods stay well under the minute after which the peer stops waiting."""
     waiting = peer.root / "waiting"
-    join = multiprocessing.process.BaseProcess.join
+    wait_for_a_result = isolation._wait_for_a_result
     give_up = time.monotonic() + 120
 
-    def join_once_the_cli_waits(self, timeout=None):
+    def wait_once_the_cli_waits(process, receiver, deadline):
         # The limit counts from the sub-call. How long a child takes to get there varies.
-        while timeout and self.is_alive() and not waiting.exists() and time.monotonic() < give_up:
+        limit = deadline - time.monotonic()
+        while process.is_alive() and not waiting.exists() and time.monotonic() < give_up:
             time.sleep(0.01)
-        return join(self, timeout)
+        return wait_for_a_result(process, receiver, time.monotonic() + limit)
 
-    monkeypatch.setattr(multiprocessing.process.BaseProcess, "join", join_once_the_cli_waits)
+    monkeypatch.setattr(isolation, "_wait_for_a_result", wait_once_the_cli_waits)
     monkeypatch.setenv("TMPDIR", str(peer.root))  # A killed child leaves its CLI's working directory.
     with pytest.raises(TimeoutError):
         run_in_subprocess(
